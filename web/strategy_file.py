@@ -8,6 +8,13 @@ from typing import Any
 
 from data_pipeline.parquet_manager import inspect_parquet_file
 from model_core.vocab import VOCAB_VERSION
+from utils.naming import (
+    export_glob,
+    find_strategy_file,
+    legacy_strategy_filenames,
+    parse_artifact_key,
+    strategy_filename,
+)
 from web.progress import (
     STRATEGIES_DIR,
     _decode_formula,
@@ -24,19 +31,32 @@ _STRATEGY_EXPORT_RE = re.compile(
 )
 
 
-def strategy_path_for_symbol(symbol: str) -> Path:
-    return STRATEGIES_DIR / f"best_{symbol}.json"
+def strategy_path_for_symbol(symbol: str, timeframe: str | None = None) -> Path:
+    """新命名的策略文件路径（写入用）。"""
+    return STRATEGIES_DIR / strategy_filename(symbol, timeframe)
+
+
+def existing_strategy_path(symbol: str, timeframe: str | None = None) -> Path | None:
+    """已存在的策略文件（读取用）：新命名优先，其次旧命名。"""
+    return find_strategy_file(STRATEGIES_DIR, symbol, timeframe)
+
+
+def symbol_timeframe_from_strategy_path(path: Path) -> tuple[str | None, str | None]:
+    """从文件名解析 (品种, 周期)；文件名不含周期时周期为 None。
+
+    文件名做过安全化（"." → "_"），需要原始品种名时应以 JSON 的 symbol 字段为准。
+    """
+    name = path.name
+    for regex in (_BEST_NAME_RE, _STRATEGY_EXPORT_RE):
+        m = regex.match(name)
+        if m:
+            symbol, timeframe = parse_artifact_key(m.group(1))
+            return (symbol or None), timeframe
+    return None, None
 
 
 def symbol_from_strategy_path(path: Path) -> str | None:
-    name = path.name
-    m = _BEST_NAME_RE.match(name)
-    if m:
-        return m.group(1)
-    m = _STRATEGY_EXPORT_RE.match(name)
-    if m:
-        return m.group(1)
-    return None
+    return symbol_timeframe_from_strategy_path(path)[0]
 
 
 def _resolve_data_file_for_symbol(
@@ -108,14 +128,15 @@ def inspect_strategy_file(
     except (json.JSONDecodeError, OSError) as exc:
         raise ValueError(f"无法解析策略 JSON: {exc}") from exc
 
+    name_symbol, name_timeframe = symbol_timeframe_from_strategy_path(p)
     if isinstance(data, list):
         formula = data
-        symbol = symbol_from_strategy_path(p)
+        symbol = name_symbol
         best_score = None
         vocab_version = "legacy"
     elif isinstance(data, dict):
         formula = data.get("formula")
-        symbol = data.get("symbol") or symbol_from_strategy_path(p)
+        symbol = data.get("symbol") or name_symbol
         best_score = data.get("best_score")
         vocab_version = data.get("vocab_version")
     else:
@@ -133,6 +154,8 @@ def inspect_strategy_file(
         timeframe = data.get("timeframe")
         data_file = data.get("data_file")
         mode = data.get("mode")
+    if not timeframe:
+        timeframe = name_timeframe
 
     data_file, tf_fallback = _resolve_data_file_for_symbol(
         symbol or "",
@@ -163,16 +186,17 @@ def inspect_strategy_file(
 def resolve_strategy_file(
     saved_path: str,
     train_symbol: str | None = None,
+    train_timeframe: str | None = None,
 ) -> str:
-    """优先使用已保存路径；否则回退到训练品种对应的 best_{symbol}.json。"""
+    """优先使用已保存路径；否则回退到训练品种 + 周期对应的 best_{产物键}.json。"""
     if saved_path:
         p = Path(saved_path)
         if p.exists():
             return str(p.resolve())
 
     if train_symbol:
-        default = strategy_path_for_symbol(train_symbol)
-        if default.exists():
+        default = existing_strategy_path(train_symbol, train_timeframe)
+        if default is not None:
             return str(default.resolve())
 
     return saved_path or ""
@@ -191,17 +215,20 @@ def _step_from_export_name(path: Path) -> int:
 def sync_best_strategy_for_symbol(
     symbol: str,
     *,
+    timeframe: str | None = None,
     data_file_hint: str | None = None,
 ) -> dict[str, Any] | None:
-    """在策略文件与检查点中选出最高分策略，写入 strategies/best_{symbol}.json。"""
+    """在策略文件与检查点中选出最高分策略，写入 strategies/best_{产物键}.json。"""
     candidates: list[tuple[float, list[int], int]] = []
 
-    strat = _load_strategy(symbol)
+    strat = _load_strategy(symbol, timeframe)
+    if timeframe is None and strat:
+        timeframe = strat.get("timeframe")
     if strat and strat.get("formula") and strat.get("best_score") is not None:
         step = int(strat.get("train_step") or strat.get("current_step") or 0)
         candidates.append((float(strat["best_score"]), strat["formula"], step))
 
-    for ckpt_path in checkpoint_glob(symbol):
+    for ckpt_path in checkpoint_glob(symbol, timeframe):
         meta = _load_checkpoint_meta(ckpt_path)
         score = meta.get("best_score")
         formula = meta.get("best_formula")
@@ -209,8 +236,7 @@ def sync_best_strategy_for_symbol(
             continue
         candidates.append((float(score), formula, int(meta.get("step") or 0)))
 
-    safe = symbol.replace(".", "_")
-    for path in STRATEGIES_DIR.glob(f"strategy_{safe}_*.json"):
+    for path in STRATEGIES_DIR.glob(export_glob(symbol, timeframe)):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
@@ -222,13 +248,13 @@ def sync_best_strategy_for_symbol(
         candidates.append((float(score), formula, _step_from_export_name(path)))
 
     if not candidates:
-        existing = strategy_path_for_symbol(symbol)
-        if existing.exists():
+        existing = existing_strategy_path(symbol, timeframe)
+        if existing is not None:
             return inspect_strategy_file(str(existing.resolve()))
         return None
 
     best_score, best_formula, best_step = max(candidates, key=lambda row: row[0])
-    out_path = strategy_path_for_symbol(symbol)
+    out_path = strategy_path_for_symbol(symbol, timeframe)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "vocab_version": VOCAB_VERSION,
@@ -238,10 +264,35 @@ def sync_best_strategy_for_symbol(
         "formula_decoded": _decode_formula(best_formula),
         "train_step": best_step,
     }
+    if timeframe:
+        payload["timeframe"] = timeframe
     if strat:
         for key in ("timeframe", "data_file", "mode", "train_steps"):
             if strat.get(key) is not None:
                 payload[key] = strat[key]
     payload = _apply_data_file_fallback(payload, data_file_hint=data_file_hint)
+    # 周期缺失时 payload 里可能补出周期，据此把文件写到正确的产物键上
+    out_path = strategy_path_for_symbol(symbol, payload.get("timeframe") or timeframe)
     out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    _drop_superseded_legacy_strategy(symbol, out_path, best_score)
     return inspect_strategy_file(str(out_path.resolve()), data_file_hint=data_file_hint)
+
+
+def _drop_superseded_legacy_strategy(
+    symbol: str,
+    out_path: Path,
+    best_score: float,
+) -> None:
+    """删除内容已并入新命名文件的旧命名策略，避免策略列表出现重复项。"""
+    for name in legacy_strategy_filenames(symbol):
+        legacy = STRATEGIES_DIR / name
+        if not legacy.is_file() or legacy.resolve() == out_path.resolve():
+            continue
+        try:
+            old = json.loads(legacy.read_text(encoding="utf-8"))
+            old_score = old.get("best_score") if isinstance(old, dict) else None
+            if old_score is not None and float(old_score) > float(best_score):
+                continue
+            legacy.unlink()
+        except (json.JSONDecodeError, OSError, TypeError, ValueError):
+            continue

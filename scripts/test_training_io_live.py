@@ -13,8 +13,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from utils.naming import artifact_key  # noqa: E402
+
 API = "http://127.0.0.1:8766"
 SYMBOL = "TESTIO"
+# 产物名含周期，setup_fixture 会按 fixture parquet 的实际周期刷新
+TIMEFRAME = "H1"
+
+
+def key() -> str:
+    return artifact_key(SYMBOL, TIMEFRAME)
 
 
 def header_get(headers: dict, name: str) -> str:
@@ -76,6 +84,16 @@ def http_post_multipart(path: str, file_path: Path, query: str = "") -> tuple[in
 
 
 def find_parquet() -> Path:
+    # 优先用 Web 上次选中的数据文件，避免依赖固定的目录层级
+    settings = ROOT / "web_settings.json"
+    if settings.is_file():
+        try:
+            last = json.loads(settings.read_text(encoding="utf-8")).get("last_data_file")
+        except (json.JSONDecodeError, OSError):
+            last = None
+        if last and Path(last).is_file():
+            return Path(last)
+
     for base in Path("D:/").iterdir():
         if not base.is_dir():
             continue
@@ -89,29 +107,33 @@ def find_parquet() -> Path:
 
 
 def setup_fixture() -> Path:
+    global TIMEFRAME
+
     from data_pipeline.parquet_manager import ParquetDataManager, inspect_parquet_file
     from model_core.engine import AlphaEngine
 
     src = find_parquet()
     info = inspect_parquet_file(str(src))
     symbol = SYMBOL
+    TIMEFRAME = info["timeframe"] or TIMEFRAME
 
     ckpt_dir = ROOT / "checkpoints"
     ckpt_dir.mkdir(exist_ok=True)
-    for old in ckpt_dir.glob(f"ckpt_{symbol}_step_*.pt"):
+    for old in ckpt_dir.glob(f"ckpt_{key()}_step_*.pt"):
         old.unlink()
 
-    hist = ROOT / f"training_history_{symbol}.json"
+    hist = ROOT / f"training_history_{key()}.json"
     if hist.exists():
         hist.unlink()
 
-    strat = ROOT / "strategies" / f"best_{symbol}.json"
+    strat = ROOT / "strategies" / f"best_{key()}.json"
     if strat.exists():
         strat.unlink()
 
     mgr = ParquetDataManager(str(src))
     mgr.load()
     engine = AlphaEngine(data_manager=mgr, target_symbol=symbol)
+    engine.timeframe = TIMEFRAME
     engine.training_history = {
         "step": [0, 1],
         "best_score": [0.1, 0.2],
@@ -150,7 +172,7 @@ def test_python_package(symbol: str) -> Path:
     from web.training_package import build_training_export_zip, import_training_package
 
     print("\n== Python package: export ==")
-    data, name = build_training_export_zip(symbol)
+    data, name = build_training_export_zip(symbol, TIMEFRAME)
     if not data or not name.endswith(".zip"):
         fail(f"bad zip output: {name!r} len={len(data)}")
     ok(f"export zip {name} ({len(data)} bytes)")
@@ -160,25 +182,25 @@ def test_python_package(symbol: str) -> Path:
 
     print("\n== Python package: import roundtrip ==")
     ckpt_dir = ROOT / "checkpoints"
-    for old in ckpt_dir.glob(f"ckpt_{symbol}_step_*.pt"):
+    for old in ckpt_dir.glob(f"ckpt_{key()}_step_*.pt"):
         old.unlink()
-    (ROOT / f"training_history_{symbol}.json").unlink(missing_ok=True)
-    (ROOT / "strategies" / f"best_{symbol}.json").unlink(missing_ok=True)
+    (ROOT / f"training_history_{key()}.json").unlink(missing_ok=True)
+    (ROOT / "strategies" / f"best_{key()}.json").unlink(missing_ok=True)
 
     result = import_training_package(data, name, expected_symbol=symbol)
     if not result.get("ok"):
         fail(f"import failed: {result}")
     ok(result["message"])
 
-    if not list(ckpt_dir.glob(f"ckpt_{symbol}_step_*.pt")):
+    if not list(ckpt_dir.glob(f"ckpt_{key()}_step_*.pt")):
         fail("checkpoint not restored after import")
     ok("checkpoint file on disk")
 
-    if not (ROOT / f"training_history_{symbol}.json").exists():
+    if not (ROOT / f"training_history_{key()}.json").exists():
         fail("training history not restored")
     ok("training history on disk")
 
-    if not (ROOT / "strategies" / f"best_{symbol}.json").exists():
+    if not (ROOT / "strategies" / f"best_{key()}.json").exists():
         fail("strategy not restored")
     ok("strategy file on disk")
 
@@ -231,7 +253,7 @@ def test_http(symbol: str, zip_path: Path) -> None:
     ok("missing checkpoint returns 404")
 
     print("\n== HTTP: training import ==")
-    for old in (ROOT / "checkpoints").glob(f"ckpt_{symbol}_step_*.pt"):
+    for old in (ROOT / "checkpoints").glob(f"ckpt_{key()}_step_*.pt"):
         old.unlink()
     status, payload = http_post_multipart(
         "/api/training/import",
@@ -255,12 +277,12 @@ def test_http(symbol: str, zip_path: Path) -> None:
     ok("rejects symbol mismatch via API")
 
     print("\n== HTTP: import single .pt ==")
-    pt_files = list((ROOT / "checkpoints").glob(f"ckpt_{symbol}_step_*.pt"))
+    pt_files = list((ROOT / "checkpoints").glob(f"ckpt_{key()}_step_*.pt"))
     if not pt_files:
         fail("no pt file for single-file import test")
     pt_copy = Path(tempfile.gettempdir()) / pt_files[0].name
     shutil.copy2(pt_files[0], pt_copy)
-    for old in (ROOT / "checkpoints").glob(f"ckpt_{symbol}_step_*.pt"):
+    for old in (ROOT / "checkpoints").glob(f"ckpt_{key()}_step_*.pt"):
         old.unlink()
     status, payload = http_post_multipart(
         "/api/training/import",
@@ -280,10 +302,10 @@ def test_http(symbol: str, zip_path: Path) -> None:
 
 
 def cleanup(symbol: str) -> None:
-    for old in (ROOT / "checkpoints").glob(f"ckpt_{symbol}_step_*.pt"):
+    for old in (ROOT / "checkpoints").glob(f"ckpt_{key()}_step_*.pt"):
         old.unlink(missing_ok=True)
-    (ROOT / f"training_history_{symbol}.json").unlink(missing_ok=True)
-    (ROOT / "strategies" / f"best_{symbol}.json").unlink(missing_ok=True)
+    (ROOT / f"training_history_{key()}.json").unlink(missing_ok=True)
+    (ROOT / "strategies" / f"best_{key()}.json").unlink(missing_ok=True)
 
 
 def main() -> None:

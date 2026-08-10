@@ -15,6 +15,7 @@ from typing import Any
 if str(Path(__file__).resolve().parents[1]) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from utils.naming import artifact_key, history_filename, legacy_history_filenames
 from utils.train_logging import strip_ansi
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -93,14 +94,16 @@ class TrainingManager:
                 raise RuntimeError(f"已有训练任务在运行: {sym}")
 
             ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-            safe_sym = symbol.replace(".", "_")
-            log_path = LOG_DIR / f"train_{safe_sym}_{ts}.log"
+            log_path = LOG_DIR / f"train_{artifact_key(symbol, timeframe)}_{ts}.log"
 
-            hist_path = PROJECT_ROOT / f"training_history_{symbol}.json"
-            try:
-                hist_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            for name in (
+                history_filename(symbol, timeframe),
+                *legacy_history_filenames(symbol),
+            ):
+                try:
+                    (PROJECT_ROOT / name).unlink(missing_ok=True)
+                except OSError:
+                    pass
 
             cmd = [
                 sys.executable,
@@ -228,6 +231,7 @@ class TrainingManager:
 
         record_training_session(
             symbol=job.symbol,
+            timeframe=job.timeframe,
             started_at=job.started_at,
             finished_at=job.finished_at,
             log_path=rel,

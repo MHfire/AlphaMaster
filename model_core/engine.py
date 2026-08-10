@@ -33,6 +33,8 @@ from .vm import StackVM
 from .backtest import MT5Backtest, estimate_periods_per_year
 from .vocab import FORMULA_VOCAB, VOCAB_VERSION, VocabVersionMismatchError  # task 12.2
 
+from utils.naming import checkpoint_filename, history_filename, strategy_filename
+
 # P3：冠军在场时间稳健性校验所需
 try:
     from strategy_manager.signal import compute_target_positions_stateless
@@ -51,14 +53,14 @@ except ImportError:
     _CHECKPOINT_DIR = pathlib.Path("checkpoints")
 
 
-def _strategy_file_for_symbol(symbol: str | None) -> str:
-    """返回该品种对应的策略文件路径。
+def _strategy_file_for_symbol(symbol: str | None, timeframe: str | None = None) -> str:
+    """返回该品种 + 周期对应的策略文件路径。
 
-    单品种训练时使用 strategies/best_{symbol}.json，
+    单品种训练时使用 strategies/best_{交易所前缀}{代码}_{周期}.json，
     多品种/未指定品种时回退到默认路径。
     """
     if symbol:
-        return str(pathlib.Path("strategies") / f"best_{symbol}.json")
+        return str(pathlib.Path("strategies") / strategy_filename(symbol, timeframe))
     return _STRATEGY_FILE
 
 
@@ -238,6 +240,8 @@ class AlphaEngine:
         self.data_manager  = data_manager
         self.n_folds       = n_folds
         self.target_symbol = target_symbol   # None = 多品种模式，str = 单品种模式
+        # 产物命名需要周期；由训练入口在构造后写入（未知时退化为不含周期的命名）
+        self.timeframe: str | None = None
         self.model   = AlphaGPT().to(ModelConfig.DEVICE)
         self.opt     = torch.optim.AdamW(self.model.parameters(), lr=1e-3)
 
@@ -1035,18 +1039,8 @@ class AlphaEngine:
             self.training_history.setdefault('batch_uniq_fmls', []).append(uniq_fmls)
             self.training_history.setdefault('batch_fml_div', []).append(fml_div)
 
-            if self.best_formula is not None:
-                from .vocab import VOCAB_VERSION
-                strategy_data = {
-                    "vocab_version": VOCAB_VERSION,
-                    "symbol": self.target_symbol,
-                    "formula": self.best_formula,
-                    "best_score": self.best_score,
-                }
-                save_path = _strategy_file_for_symbol(self.target_symbol)
-                pathlib.Path(save_path).parent.mkdir(parents=True, exist_ok=True)
-                with open(save_path, "w") as fp:
-                    json.dump(strategy_data, fp, indent=2)
+            # 走统一保存：按品种 + 周期命名，并保留 data_file/timeframe 等元数据
+            self._save_strategy_live()
 
             self._save_training_history_live()
 
@@ -1155,26 +1149,13 @@ class AlphaEngine:
         # ── End of training ──────────────────────────────────────────
         # 仅当跑满最终步时才保存最终 strategy 和历史
         if end_step == ModelConfig.TRAIN_STEPS:
-            if self.best_formula is not None:
-                from .vocab import VOCAB_VERSION
-                strategy_data = {
-                    "vocab_version": VOCAB_VERSION,
-                    "symbol": self.target_symbol,
-                    "formula": self.best_formula,
-                    "best_score": self.best_score,
-                }
-                save_path = _strategy_file_for_symbol(self.target_symbol)
-                pathlib.Path(save_path).parent.mkdir(parents=True, exist_ok=True)
-                # P1-3: 原子写入
-                tmp_path = save_path + ".tmp"
-                with open(tmp_path, "w", encoding="utf-8") as fp:
-                    json.dump(strategy_data, fp, indent=2, ensure_ascii=False)
-                os.replace(tmp_path, save_path)
+            self._save_strategy_live()
+            strategy_path = _strategy_file_for_symbol(self.target_symbol, self.timeframe)
 
             sym_tag = f"[{self.target_symbol}] " if self.target_symbol else ""
             self.training_history.pop('_low_entropy_streak', None)
             hist_path = (
-                f"training_history_{self.target_symbol}.json"
+                history_filename(self.target_symbol, self.timeframe)
                 if self.target_symbol else "training_history.json"
             )
             # P1-3: 原子写入
@@ -1192,7 +1173,7 @@ class AlphaEngine:
             print(f"  自适应噪声   : 启用={ModelConfig.ADAPTIVE_NOISE}，范围=[{ModelConfig.NOISE_MIN}, {ModelConfig.NOISE_MAX}]")
             print(f"  部分层重置   : 启用={ModelConfig.PARTIAL_RESET}，层={ModelConfig.PARTIAL_RESET_LAYERS}")
             print(f"  重启次数     : {self._restart_count}")
-            print(f"  策略已保存   : {save_path}")
+            print(f"  策略已保存   : {strategy_path}")
 
 
     # ── 实时保存最优公式（防进程意外退出丢失）────────────────────────────────
@@ -1205,7 +1186,7 @@ class AlphaEngine:
         if not self.target_symbol:
             return
         try:
-            hist_path = f"training_history_{self.target_symbol}.json"
+            hist_path = history_filename(self.target_symbol, self.timeframe)
             payload = {
                 k: v for k, v in self.training_history.items()
                 if k != "_low_entropy_streak"
@@ -1233,7 +1214,7 @@ class AlphaEngine:
             return
         try:
             from .vocab import VOCAB_VERSION
-            save_path = _strategy_file_for_symbol(self.target_symbol)
+            save_path = _strategy_file_for_symbol(self.target_symbol, self.timeframe)
             pathlib.Path(save_path).parent.mkdir(parents=True, exist_ok=True)
 
             existing: dict = {}
@@ -1286,8 +1267,10 @@ class AlphaEngine:
     def save_checkpoint(self, step: int, path: str | None = None) -> str:
         _CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
         if path is None:
-            sym_tag = f"_{self.target_symbol}" if self.target_symbol else ""
-            path = str(_CHECKPOINT_DIR / f"ckpt{sym_tag}_step_{step:04d}.pt")
+            path = str(
+                _CHECKPOINT_DIR
+                / checkpoint_filename(self.target_symbol, self.timeframe, step)
+            )
         ckpt = {
             "step":                 step,
             "vocab_version":        VOCAB_VERSION,   # task 12.2: 版本校验所需

@@ -1,3 +1,5 @@
+
+
 """benchmark_speed.py — 诊断训练速度瓶颈"""
 import sys, time
 from pathlib import Path

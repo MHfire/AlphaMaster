@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,8 +21,10 @@ def isolated_training_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def test_record_and_summarize_session(isolated_training_time: Path) -> None:
-    start = datetime(2026, 7, 14, 10, 0, 0, tzinfo=timezone.utc)
-    end = start + timedelta(hours=2, minutes=30)
+    # 相对当前时间取样：active=True 的会话时长按 now - started_at 计算，
+    # 用固定日期会随时间流逝而膨胀。
+    end = datetime.now(timezone.utc)
+    start = end - timedelta(hours=2, minutes=30)
     tt.record_training_session(
         symbol="XAUUSD",
         started_at=start.isoformat(),
@@ -35,7 +38,7 @@ def test_record_and_summarize_session(isolated_training_time: Path) -> None:
 
     job = {
         "symbol": "XAUUSD",
-        "started_at": (end + timedelta(minutes=5)).isoformat(),
+        "started_at": datetime.now(timezone.utc).isoformat(),
         "finished_at": None,
     }
     live = tt.get_training_time_summary("XAUUSD", job=job, active=True)
@@ -48,11 +51,72 @@ def test_backfill_from_logs(isolated_training_time: Path) -> None:
     log.write_text("train\n", encoding="utf-8")
     start_ts = datetime(2026, 7, 14, 12, 0, 0, tzinfo=timezone.utc).timestamp()
     end_ts = start_ts + 3600
-    import os
-
     os.utime(log, (start_ts, end_ts))
 
     summary = tt.get_training_time_summary("XAUUSD")
     assert summary.history_total_seconds >= 3500
     data = json.loads((isolated_training_time / "training_time_XAUUSD.json").read_text(encoding="utf-8"))
     assert len(data["sessions"]) >= 1
+
+
+def test_renamed_log_is_not_counted_twice(isolated_training_time: Path) -> None:
+    """迁移把日志改名后，同一次训练不能被日志回填再统计一遍。"""
+    start = datetime(2026, 7, 14, 12, 0, 0, tzinfo=timezone.utc)
+    stats = isolated_training_time / "training_time_SH600028_M15.json"
+    stats.write_text(
+        json.dumps(
+            {
+                "symbol": "600028",
+                "sessions": [
+                    {
+                        "log_path": "logs/train_600028_20260714_120000.log",
+                        "started_at": start.isoformat(),
+                        "finished_at": (start + timedelta(hours=1)).isoformat(),
+                        "seconds": 3600,
+                        "source": "web_job",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    log = isolated_training_time / "logs" / "train_SH600028_M15_20260714_120000.log"
+    log.write_text("train\n", encoding="utf-8")
+    os.utime(log, (start.timestamp(), start.timestamp() + 3600))
+
+    summary = tt.get_training_time_summary("600028", timeframe="M15")
+    assert summary.history_total_seconds == 3600
+
+
+def test_duplicate_sessions_are_pruned_and_persisted(isolated_training_time: Path) -> None:
+    start = datetime(2026, 7, 14, 12, 0, 0, tzinfo=timezone.utc)
+    stats = isolated_training_time / "training_time_SH600028_M15.json"
+    stats.write_text(
+        json.dumps(
+            {
+                "symbol": "600028",
+                "sessions": [
+                    {
+                        "log_path": "logs/train_SH600028_M15_20260714_120000.log",
+                        "started_at": start.isoformat(),
+                        "seconds": 999,
+                        "source": "log_backfill",
+                    },
+                    {
+                        "log_path": "logs/train_600028_20260714_120000.log",
+                        "started_at": start.isoformat(),
+                        "seconds": 3600,
+                        "source": "web_job",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary = tt.get_training_time_summary("600028", timeframe="M15")
+    assert summary.history_total_seconds == 3600
+
+    saved = json.loads(stats.read_text(encoding="utf-8"))
+    assert len(saved["sessions"]) == 1
+    assert saved["sessions"][0]["source"] == "web_job"

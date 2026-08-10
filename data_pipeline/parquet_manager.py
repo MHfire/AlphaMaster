@@ -11,79 +11,16 @@ from loguru import logger
 from config import Config
 from data_pipeline.data_manager import MT5DataManager
 from model_core.features import MT5FeatureEngineer
+from utils.naming import CANONICAL_TIMEFRAMES, TIMEFRAME_ALIASES, normalize_timeframe
 
-# Canonical labels used across the project
-_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "MN1")
-
-# Filename suffix aliases → canonical (case-insensitive keys)
-_TF_ALIASES: dict[str, str] = {
-    # M1
-    "m1": "M1",
-    "1m": "M1",
-    "1min": "M1",
-    "min1": "M1",
-    # M5
-    "m5": "M5",
-    "5m": "M5",
-    "5min": "M5",
-    "min5": "M5",
-    # M15
-    "m15": "M15",
-    "15m": "M15",
-    "15min": "M15",
-    "min15": "M15",
-    # M30
-    "m30": "M30",
-    "30m": "M30",
-    "30min": "M30",
-    "min30": "M30",
-    # H1
-    "h1": "H1",
-    "1h": "H1",
-    "60m": "H1",
-    "60min": "H1",
-    "min60": "H1",
-    "60": "H1",
-    # H4
-    "h4": "H4",
-    "4h": "H4",
-    "240m": "H4",
-    "240min": "H4",
-    "min240": "H4",
-    "240": "H4",
-    # D1
-    "d1": "D1",
-    "1d": "D1",
-    "day": "D1",
-    "daily": "D1",
-    "1440m": "D1",
-    "1440min": "D1",
-    # W1
-    "w1": "W1",
-    "1w": "W1",
-    "week": "W1",
-    "weekly": "W1",
-    # MN1 (month) — avoid bare "1m" which already maps to M1
-    "mn1": "MN1",
-    "1mo": "MN1",
-    "1mon": "MN1",
-    "month": "MN1",
-    "monthly": "MN1",
-}
+# 周期标签与别名表的唯一真源在 utils.naming；此处保留别名供既有导入方使用
+_TIMEFRAMES = CANONICAL_TIMEFRAMES
+_TF_ALIASES = TIMEFRAME_ALIASES
 
 
 def normalize_timeframe_token(token: str) -> str | None:
     """Map a filename timeframe token to canonical M1/M5/.../MN1."""
-    raw = (token or "").strip()
-    if not raw:
-        return None
-    key = raw.lower().replace("-", "").replace("_", "")
-    if key in _TF_ALIASES:
-        return _TF_ALIASES[key]
-    upper = raw.upper()
-    if upper in _TIMEFRAMES:
-        return upper
-    return None
+    return normalize_timeframe(token)
 
 
 def parse_parquet_filename(path: str | Path) -> tuple[str, str]:

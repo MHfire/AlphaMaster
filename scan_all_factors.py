@@ -1,5 +1,5 @@
 """
-scan_all_factors.py — 扫描 strategies/best_{symbol}.json，单品种 solo 回测（只看收益）
+scan_all_factors.py — 扫描 strategies/best_{品种}_{周期}.json，单品种 solo 回测（只看收益）
 
 判定有效：年化收益 > 0（忽略 MDD / Sharpe / WF）
 数据：D:\\K线数据 离线 H1
@@ -22,6 +22,7 @@ from data_pipeline.fetcher import MT5DataFetcher
 from model_core.vocab import VOCAB_VERSION
 from model_core.vm import StackVM
 from strategy_manager.signal import compute_target_positions_stateless
+from utils.naming import parse_artifact_key
 
 PERIODS_PER_YEAR = 6240
 COST = {
@@ -89,7 +90,7 @@ def load_best(path: Path) -> dict | None:
     sym = data.get("symbol")
     if not sym:
         m = re.match(r"best_(.+)\.json", path.name)
-        sym = m.group(1) if m else None
+        sym = parse_artifact_key(m.group(1))[0] if m else None
     if not sym or sym in ("index", "precious_metals", "forex", "metals_comm"):
         return None
     return {"symbol": sym, "formula": [int(t) for t in formula], "path": str(path)}

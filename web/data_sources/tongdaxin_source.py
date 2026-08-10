@@ -5,6 +5,7 @@ import threading
 import time
 from datetime import datetime, timezone, timedelta
 
+from utils.naming import resolve_ashare_market
 from web.data_sources.base import Bar, DataSource, DataSourceUnavailable
 
 # 通达信行情服务器（多个备选，按延迟排序）
@@ -42,31 +43,20 @@ _PRESETS = ["600519", "000001", "300750", "601318", "000858", "sh000001", "sz399
 def _parse_market(code: str) -> tuple[int, str]:
     """返回 (market, pure_code)。1=上海, 0=深圳。
 
-    优先按代码本身判定市场（002/003/300/301=深市中小板/创业板，
-    60/688/689=沪市主板/科创板，5=沪市基金，9=沪市B股，11/13=沪市转债），
-    仅当代码本身有歧义时（000xxx 可能是上证指数或深市股票）才以 sh/sz 前缀为准。
-    这样即使用户误写 sh002080 也能自动纠正为深市。
+    市场判定规则统一由 utils.naming.resolve_ashare_market 提供（唯一真源），
+    这里只把交易所前缀映射为 pytdx 的 market 编号。北交所代码 pytdx 无独立
+    market，沿用深市编号。
     """
     c = code.strip().upper()
+    market = resolve_ashare_market(c)
+    if market:
+        prefix, pure = market
+        return (1 if prefix == "SH" else 0), pure
+
+    # 非 6 位 A 股代码：仅按用户写的 sh/sz 前缀判定，默认深市
     has_prefix = c.startswith("SH") or c.startswith("SZ")
-    prefix_market = 1 if c.startswith("SH") else 0
     pure = c[2:] if has_prefix else c
-
-    # 无歧义代码：按代码前缀直接判定，忽略用户写的 sh/sz 前缀
-    if pure.startswith(("002", "003", "300", "301")):
-        return 0, pure  # 深市中小板 / 创业板
-    if pure.startswith(("60", "688", "689")):
-        return 1, pure  # 沪市主板 / 科创板
-    if pure[:1] in ("5", "9") or pure.startswith(("11", "13")):
-        return 1, pure  # 沪市基金 / B股 / 转债
-    if pure.startswith("399"):
-        return 0, pure  # 深证指数
-
-    # 歧义代码：000xxx — 上证指数(sh000001/sh000300) vs 深市股票(sz000001=平安银行)
-    # 此时以 sh/sz 前缀为准；无前缀则默认深市股票
-    if has_prefix:
-        return prefix_market, pure
-    return 0, pure  # 无前缀的 000xxx 默认深市股票
+    return (1 if c.startswith("SH") else 0), pure
 
 
 _CST = timezone(timedelta(hours=8))  # 通达信返回的 datetime 为北京时间（UTC+8）

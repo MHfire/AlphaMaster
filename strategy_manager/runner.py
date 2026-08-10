@@ -83,6 +83,7 @@ except ImportError:
         def close_all_positions(self, symbol, magic=None, *, filter_magic=True):
             self._unavailable("close_all_positions()")
 from model_core.vm import StackVM
+from utils.naming import find_strategy_file, timeframe_from_mt5
 from strategy_manager.portfolio import MT5PortfolioManager
 from strategy_manager.risk import MT5RiskEngine
 from strategy_manager.signal import (
@@ -119,6 +120,7 @@ class MT5StrategyRunner:
 
         strategies_dir = _Path("strategies")
         archive_dir    = strategies_dir / "archive"
+        _live_timeframe = timeframe_from_mt5(getattr(Config, "TIMEFRAME", None))
 
         def _load_formula(path: "_Path") -> "list[int] | None":
             """加载单个策略文件，返回 formula token 列表，失败返回 None。"""
@@ -152,11 +154,11 @@ class MT5StrategyRunner:
         # ── 为每品种收集所有有效公式（支持多条）────────────────────
         # 查找顺序：
         #   forex 组：
-        #     1. strategies/best_{sym}.json（per-symbol 主策略）
+        #     1. strategies/best_{品种}_{周期}.json（per-symbol 主策略）
         #     2. strategies/best_forex.json（组策略，forex_v2）
         #     3. strategies/archive/best_forex_*.json（归档，forex_v1）
         #   metals_comm 组：
-        #     1. strategies/best_{sym}.json（per-symbol 主策略）
+        #     1. strategies/best_{品种}_{周期}.json（per-symbol 主策略）
         #     2. strategies/best_metals_comm.json（组策略，metals_comm_v2）
 
         for sym in Config.SYMBOLS:
@@ -173,8 +175,10 @@ class MT5StrategyRunner:
                 formulas_for_sym.append(f)
                 logger.info(f"[Runner] {sym}: 加载公式 [{label}] {f}")
 
-            # 1. per-symbol 策略文件
-            _add(_load_formula(strategies_dir / f"best_{sym}.json"), f"best_{sym}")
+            # 1. per-symbol 策略文件（按「品种 + 周期」命名，找不到再回落旧命名）
+            per_symbol = find_strategy_file(strategies_dir, sym, _live_timeframe)
+            if per_symbol is not None:
+                _add(_load_formula(per_symbol), per_symbol.stem)
 
             # 2. forex 组共享策略（forex_v2）
             if sym in forex_group:

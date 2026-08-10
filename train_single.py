@@ -4,8 +4,8 @@ train_single.py — 单品种训练入口
 用法:
     python train_single.py XAUUSD [--offline]
 
-每个品种独立训练，checkpoint: checkpoints/ckpt_{symbol}_step_{N}.pt
-训练完成后保存策略: strategies/best_{symbol}.json
+每个品种独立训练，checkpoint: checkpoints/ckpt_{品种}_{周期}_step_{N}.pt
+训练完成后保存策略: strategies/best_{品种}_{周期}.json
 """
 import sys, time, pathlib
 from pathlib import Path
@@ -17,14 +17,15 @@ from data_pipeline.fetcher import MT5DataFetcher
 from data_pipeline.data_manager import MT5DataManager
 from model_core.config import ModelConfig
 from model_core.engine import AlphaEngine
+from utils.naming import find_checkpoints, strategy_filename, timeframe_from_mt5
 
 
 def train_single(fetcher, symbol: str, offline: bool):
     """训练单个品种。
 
-    自动检测 checkpoint 续训，完成后保存策略到 strategies/best_{symbol}.json。
+    自动检测 checkpoint 续训，完成后保存策略到 strategies/best_{品种}_{周期}.json。
     """
-    import json, glob as _g
+    import json
 
     print(f"\n{'='*60}")
     print(f"  AlphaGPT 单品种训练 — {symbol}")
@@ -51,15 +52,17 @@ def train_single(fetcher, symbol: str, offline: bool):
     finally:
         Config.SYMBOLS = original
 
+    timeframe = timeframe_from_mt5(Config.TIMEFRAME)
+
     engine = AlphaEngine(data_manager=mgr, target_symbol=symbol)
+    engine.timeframe = timeframe
 
     # 自动续训
-    ckpt_pattern = str(pathlib.Path("checkpoints") / f"ckpt_{symbol}_step_*.pt")
-    ckpt_files = sorted(_g.glob(ckpt_pattern))
+    ckpt_files = find_checkpoints("checkpoints", symbol, timeframe)
     start_step = 0
 
     if ckpt_files:
-        latest = ckpt_files[-1]
+        latest = str(ckpt_files[-1])
         try:
             engine.load_checkpoint(latest)
             start_step = engine._step if hasattr(engine, '_step') else int(
@@ -71,28 +74,29 @@ def train_single(fetcher, symbol: str, offline: bool):
 
     if start_step >= ModelConfig.TRAIN_STEPS:
         print(f"  [完成] {symbol} 已完成全部 {ModelConfig.TRAIN_STEPS} 步，跳过训练")
-        _save_strategy(engine, symbol)
+        _save_strategy(engine, symbol, timeframe)
         return engine
 
     if start_step == 0:
         print(f"  [新训] 从 step 0 开始")
 
     engine.train(start_step=start_step)
-    _save_strategy(engine, symbol)
+    _save_strategy(engine, symbol, timeframe)
     return engine
 
 
-def _save_strategy(engine, symbol):
+def _save_strategy(engine, symbol, timeframe=None):
     """保存单品种策略"""
     import json
     from model_core.vocab import VOCAB_VERSION
 
     pathlib.Path("strategies").mkdir(exist_ok=True)
-    path = pathlib.Path("strategies") / f"best_{symbol}.json"
+    path = pathlib.Path("strategies") / strategy_filename(symbol, timeframe)
 
     data = {
         "vocab_version": VOCAB_VERSION,
         "symbol": symbol,
+        "timeframe": timeframe,
         "mode": "single",
         "formula": engine.best_formula,
         "formula_decoded": engine._decode_formula(engine.best_formula)

@@ -10,11 +10,13 @@ AlphaGPT MT5 仓库速读
 - strategy_manager/：实盘策略执行。信号生成、风控、持仓管理
 - execution/：MT5 下单与报价（MT5Trader、MT5PriceFeed）
 - backtest_viz/：回测图表与报告
+- utils/naming.py：训练产物命名规则唯一真源（交易所前缀 + 代码 + 周期）
 - paper/、lord/、times.py：研究材料或独立实验脚本（不直接参与主流程）
 
 主流程（从数据到实盘）
 1) data_pipeline 从 MT5 或本地缓存加载 H1 OHLCV
-2) model_core 训练生成最优公式（strategies/best_{symbol}.json）
+2) model_core 训练生成最优公式（strategies/best_{品种}_{周期}.json，A 股带交易所前缀，
+   如 best_SH600028_M15.json；命名规则的唯一真源在 utils/naming.py）
 3) strategy_manager 读取公式，计算 tanh 连续仓位信号
 4) risk 计算手数，execution 通过 MT5 API 下单
 5) portfolio 持仓落地到本地 JSON（portfolio_state.json）

@@ -1,8 +1,16 @@
 const API = "";
 let selectedDataFile = null;
 let selectedSymbol = null;
+let selectedTimeframe = null;
 let selectedStrategyFile = null;
 let selectedStrategySymbol = null;
+let selectedStrategyTimeframe = null;
+
+// 训练产物按「品种 + 周期」区分，所有按品种定位的接口都要带上周期
+function tfQuery(timeframe, prefix = "&") {
+  const tf = (timeframe || "").trim();
+  return tf ? `${prefix}timeframe=${encodeURIComponent(tf)}` : "";
+}
 let chart = null;
 let chartSymbol = null;
 let pollTimer = null;
@@ -237,6 +245,7 @@ function renderDataFileCard(info) {
     card.innerHTML = '<div class="data-file-empty">尚未选择数据文件</div>';
     selectedDataFile = null;
     selectedSymbol = null;
+    selectedTimeframe = null;
     startBtn.disabled = true;
     if ($("retrainBtn")) $("retrainBtn").disabled = true;
     if ($("exportBtn")) $("exportBtn").disabled = true;
@@ -247,6 +256,7 @@ function renderDataFileCard(info) {
 
   selectedDataFile = info.data_file;
   selectedSymbol = info.symbol || null;
+  selectedTimeframe = info.timeframe || null;
 
   if (info.valid === false) {
     card.className = "data-file-card invalid";
@@ -318,6 +328,7 @@ function renderStrategyFileCard(info) {
 
   selectedStrategyFile = info.strategy_file;
   selectedStrategySymbol = info.symbol || null;
+  selectedStrategyTimeframe = info.timeframe || null;
   card.className = "data-file-card valid";
   const timeframeItem = info.timeframe
     ? `<div class="item"><span class="label">周期</span><span class="value">${info.timeframe}</span></div>`
@@ -567,10 +578,13 @@ function renderChart(history, label, progress) {
   $("chartHint").textContent = `${steps.length} 个记录点`;
 }
 
-async function loadSymbolChart(symbol, progress) {
+async function loadSymbolChart(symbol, progress, timeframe) {
   if (!symbol) return;
+  const tf = timeframe || selectedTimeframe;
   try {
-    const data = await fetchJSON(`/api/symbols/${encodeURIComponent(symbol)}`);
+    const data = await fetchJSON(
+      `/api/symbols/${encodeURIComponent(symbol)}${tfQuery(tf, "?")}`
+    );
     renderChart(data.history, symbol, progress || data);
     $("formulaText").textContent = data.formula_decoded || "—";
   } catch (e) {
@@ -664,14 +678,16 @@ async function refreshOverview() {
   renderStrategies(strategies.strategies);
 
   const sym = overview.progress?.symbol || selectedSymbol || training?.job?.symbol;
+  const tf =
+    overview.progress?.timeframe || selectedTimeframe || training?.job?.timeframe;
   const trainingActive = !!training?.active;
   if (lastTrainingActive && !trainingActive && sym) {
-    await applyBestStrategyForBacktest(sym, null);
+    await applyBestStrategyForBacktest(sym, null, tf);
   }
   lastTrainingActive = trainingActive;
 
   if (sym && (training?.active || overview.progress)) {
-    await loadSymbolChart(sym, overview.progress);
+    await loadSymbolChart(sym, overview.progress, tf);
   }
 
   await refreshDebugLogs();
@@ -905,15 +921,16 @@ async function browseStrategyFile() {
   }
 }
 
-async function applyBestStrategyForBacktest(symbol, strategyFile) {
+async function applyBestStrategyForBacktest(symbol, strategyFile, timeframe) {
   if (strategyFile) {
     renderStrategyFileCard(strategyFile);
     return;
   }
   if (!symbol) return;
+  const tf = timeframe || selectedTimeframe;
   try {
     const res = await fetchJSON(
-      `/api/strategy-file/sync-best?symbol=${encodeURIComponent(symbol)}`,
+      `/api/strategy-file/sync-best?symbol=${encodeURIComponent(symbol)}${tfQuery(tf)}`,
       { method: "POST" }
     );
     renderStrategyFileCard(res);
@@ -925,7 +942,11 @@ async function applyBestStrategyForBacktest(symbol, strategyFile) {
 async function loadBacktestStrategyContext() {
   const sym = selectedStrategySymbol || selectedSymbol;
   if (sym) {
-    await applyBestStrategyForBacktest(sym, null);
+    await applyBestStrategyForBacktest(
+      sym,
+      null,
+      selectedStrategyTimeframe || selectedTimeframe
+    );
     return;
   }
   try {
@@ -942,7 +963,8 @@ async function browseDataFile() {
     if (res.cancelled) return;
     renderDataFileCard(res);
     selectedSymbol = res.symbol;
-    await loadSymbolChart(res.symbol);
+    selectedTimeframe = res.timeframe || null;
+    await loadSymbolChart(res.symbol, null, selectedTimeframe);
   } catch (e) {
     $("debugView").scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
@@ -960,6 +982,7 @@ async function startTraining() {
       body: JSON.stringify({ data_file: selectedDataFile, from_scratch: false }),
     });
     selectedSymbol = res.data_file?.symbol || res.job?.symbol;
+    selectedTimeframe = res.data_file?.timeframe || res.job?.timeframe || null;
     renderDataFileCard(res.data_file);
     await refreshOverview();
   } catch (e) {
@@ -985,6 +1008,7 @@ async function retrainFromScratch() {
       body: JSON.stringify({ data_file: selectedDataFile, from_scratch: true }),
     });
     selectedSymbol = res.data_file?.symbol || res.job?.symbol;
+    selectedTimeframe = res.data_file?.timeframe || res.job?.timeframe || null;
     renderDataFileCard(res.data_file);
     await refreshOverview();
   } catch (e) {
@@ -994,7 +1018,12 @@ async function retrainFromScratch() {
 
 function updateExportBtn(progress, strategies) {
   const sym = progress?.symbol || selectedSymbol;
-  const hasStrategy = progress?.has_strategy || (strategies || []).some((s) => s.symbol === sym);
+  const tf = progress?.timeframe || selectedTimeframe;
+  const hasStrategy =
+    progress?.has_strategy ||
+    (strategies || []).some(
+      (s) => s.symbol === sym && (!tf || !s.timeframe || s.timeframe === tf)
+    );
   const btn = $("exportBtn");
   if (btn) btn.disabled = !sym || !hasStrategy;
 }
@@ -1031,7 +1060,10 @@ async function exportTraining() {
     await logClientError("请先选择数据文件");
     return;
   }
-  const path = `/api/training/${encodeURIComponent(sym)}/export`;
+  const path = `/api/training/${encodeURIComponent(sym)}/export${tfQuery(
+    selectedTimeframe,
+    "?"
+  )}`;
   try {
     const res = await fetch(API + path);
     if (!res.ok) {
@@ -1079,10 +1111,15 @@ async function handleImportTrainingFile(event) {
   form.append("file", file);
 
   try {
-    const res = await fetch(`${API}/api/training/import?symbol=${encodeURIComponent(sym)}`, {
-      method: "POST",
-      body: form,
-    });
+    const res = await fetch(
+      `${API}/api/training/import?symbol=${encodeURIComponent(sym)}${tfQuery(
+        selectedTimeframe
+      )}`,
+      {
+        method: "POST",
+        body: form,
+      }
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       throw new Error(formatApiError(data, res.status, "/api/training/import"));
@@ -1116,7 +1153,10 @@ async function exportStrategy() {
     await logClientError("请先选择数据文件");
     return;
   }
-  const path = `/api/strategies/${encodeURIComponent(sym)}/export`;
+  const path = `/api/strategies/${encodeURIComponent(sym)}/export${tfQuery(
+    selectedTimeframe,
+    "?"
+  )}`;
   try {
     const res = await fetch(API + path);
     if (!res.ok) {
@@ -1145,7 +1185,8 @@ async function stopTraining() {
     const res = await fetchJSON("/api/training/stop", { method: "POST" });
     await refreshOverview();
     const sym = res.training?.job?.symbol || selectedSymbol;
-    await applyBestStrategyForBacktest(sym, res.strategy_file);
+    const tf = res.training?.job?.timeframe || selectedTimeframe;
+    await applyBestStrategyForBacktest(sym, res.strategy_file, tf);
   } catch (e) {
     $("debugView").scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
@@ -2061,15 +2102,16 @@ async function loadRtStrategies() {
   const opts = ['<option value="">— 选择已保存策略 —</option>'];
   if (rtImportedStrategy) {
     const isym = escHtml(rtImportedStrategy.symbol || "");
+    const itf = escHtml(rtImportedStrategy.timeframe || "");
     opts.push(
-      `<option value="${escHtml(rtImportedStrategy.path)}" data-symbol="${isym}">导入: ${escHtml(rtImportedStrategy.name)}</option>`
+      `<option value="${escHtml(rtImportedStrategy.path)}" data-symbol="${isym}" data-timeframe="${itf}">导入: ${escHtml(rtImportedStrategy.name)}</option>`
     );
   }
   rows.forEach((r) => {
     const score = r.best_score != null ? Number(r.best_score).toFixed(3) : "—";
     const tf = r.timeframe ? ` ${r.timeframe}` : "";
     opts.push(
-      `<option value="${escHtml(r.strategy_file)}" data-symbol="${escHtml(r.symbol || "")}">${escHtml(r.symbol)}${tf} · 分数 ${score}</option>`
+      `<option value="${escHtml(r.strategy_file)}" data-symbol="${escHtml(r.symbol || "")}" data-timeframe="${escHtml(r.timeframe || "")}">${escHtml(r.symbol)}${tf} · 分数 ${score}</option>`
     );
   });
   const prev = sel.value;
@@ -2124,13 +2166,15 @@ function onRtSourceChange() {
   }
 }
 
+const RT_TIMEFRAME_SUFFIX_RE = /_(M1|M5|M15|M30|H1|H4|D1|W1|MN1)$/i;
+
 function rtParseSymbolFromFilename(pathOrName) {
   const name = String(pathOrName || "").split(/[/\\]/).pop() || "";
   let m = name.match(/^best_(.+)\.json$/i);
-  if (m) return m[1];
-  m = name.match(/^strategy_(.+)_step\d+/i);
-  if (m) return m[1];
-  return "";
+  if (!m) m = name.match(/^strategy_(.+)_step\d+/i);
+  if (!m) return "";
+  // 文件名形如 best_SH600028_M15.json，剥掉周期后缀只留品种
+  return m[1].replace(RT_TIMEFRAME_SUFFIX_RE, "");
 }
 
 function rtApplySymbolFromStrategy(sym) {
@@ -2158,6 +2202,20 @@ function onRtStrategyChange() {
       : "";
   const sym = fromOpt || fromImport || rtParseSymbolFromFilename(sel.value);
   rtApplySymbolFromStrategy(sym);
+  rtApplyTimeframeFromStrategy((opt && opt.dataset.timeframe) || "");
+}
+
+// 策略文件带周期时，监控周期默认跟随策略，避免与训练周期不一致
+function rtApplyTimeframeFromStrategy(timeframe) {
+  const tf = String(timeframe || "").trim();
+  if (!tf) return;
+  const tfSel = $("rtTimeframeSelect");
+  if (!tfSel) return;
+  const canon = tf.toUpperCase();
+  const wanted = { M1: "1m", M5: "5m", M15: "15m", M30: "30m", H1: "1h", H4: "4h", D1: "1d", W1: "1w", MN1: "1M" }[canon];
+  const options = Array.from(tfSel.options).map((o) => o.value);
+  const match = [tf, wanted].find((v) => v && options.includes(v));
+  if (match) tfSel.value = match;
 }
 
 async function rtBrowseStrategy() {
@@ -2169,6 +2227,7 @@ async function rtBrowseStrategy() {
       path: res.strategy_file,
       name,
       symbol: (res.symbol || "").trim() || rtParseSymbolFromFilename(name),
+      timeframe: (res.timeframe || "").trim(),
     };
     await loadRtStrategies();
     rtApplySymbolFromStrategy(rtImportedStrategy.symbol);

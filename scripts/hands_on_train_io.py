@@ -15,8 +15,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from utils.naming import artifact_key  # noqa: E402
+
 API = "http://127.0.0.1:8765"
 SYMBOL = "ADAUSD"
+TIMEFRAME = "H1"
+# 产物键（交易所前缀 + 代码 + 周期），main() 会按服务端实际选中的数据文件刷新
+KEY = artifact_key(SYMBOL, TIMEFRAME)
 WORKDIR = Path(tempfile.mkdtemp(prefix="am_train_io_"))
 
 
@@ -95,9 +100,9 @@ def ui_export_enabled() -> bool:
 def backup_symbol_files() -> Path:
     bak = WORKDIR / "backup"
     bak.mkdir(parents=True)
-    for p in (ROOT / "checkpoints").glob(f"ckpt_{SYMBOL}_step_*.pt"):
+    for p in (ROOT / "checkpoints").glob(f"ckpt_{KEY}_step_*.pt"):
         shutil.copy2(p, bak / p.name)
-    for name in [f"training_history_{SYMBOL}.json", f"strategies/best_{SYMBOL}.json"]:
+    for name in [f"training_history_{KEY}.json", f"strategies/best_{KEY}.json"]:
         src = ROOT / name
         if src.exists():
             shutil.copy2(src, bak / Path(name).name)
@@ -105,43 +110,45 @@ def backup_symbol_files() -> Path:
 
 
 def restore_backup(bak: Path) -> None:
-    for p in (ROOT / "checkpoints").glob(f"ckpt_{SYMBOL}_step_*.pt"):
+    for p in (ROOT / "checkpoints").glob(f"ckpt_{KEY}_step_*.pt"):
         p.unlink(missing_ok=True)
-    (ROOT / f"training_history_{SYMBOL}.json").unlink(missing_ok=True)
+    (ROOT / f"training_history_{KEY}.json").unlink(missing_ok=True)
     for p in bak.glob("ckpt_*.pt"):
         shutil.copy2(p, ROOT / "checkpoints" / p.name)
-    for name in [f"training_history_{SYMBOL}.json", f"best_{SYMBOL}.json"]:
+    for name in [f"training_history_{KEY}.json", f"best_{KEY}.json"]:
         src = bak / name
         if src.exists():
-            dest = ROOT / ("strategies" if name.startswith("best_") else "") / name
-            if name.startswith("best_"):
-                dest = ROOT / "strategies" / name
-            else:
-                dest = ROOT / name
+            dest = ROOT / "strategies" / name if name.startswith("best_") else ROOT / name
             shutil.copy2(src, dest)
 
 
 def clear_symbol_files() -> None:
-    for p in (ROOT / "checkpoints").glob(f"ckpt_{SYMBOL}_step_*.pt"):
+    for p in (ROOT / "checkpoints").glob(f"ckpt_{KEY}_step_*.pt"):
         p.unlink()
-    (ROOT / f"training_history_{SYMBOL}.json").unlink(missing_ok=True)
+    (ROOT / f"training_history_{KEY}.json").unlink(missing_ok=True)
 
 
 def list_symbol_files() -> dict:
     return {
-        "ckpts": sorted(p.name for p in (ROOT / "checkpoints").glob(f"ckpt_{SYMBOL}_step_*.pt")),
-        "history": (ROOT / f"training_history_{SYMBOL}.json").exists(),
-        "strategy": (ROOT / "strategies" / f"best_{SYMBOL}.json").exists(),
+        "ckpts": sorted(p.name for p in (ROOT / "checkpoints").glob(f"ckpt_{KEY}_step_*.pt")),
+        "history": (ROOT / f"training_history_{KEY}.json").exists(),
+        "strategy": (ROOT / "strategies" / f"best_{KEY}.json").exists(),
     }
 
 
 def main() -> None:
+    global KEY
+
     print("=== 导出/导入训练 实操 ===")
     print(f"工作目录: {WORKDIR}")
 
     step("1. 检查服务与 UI 按钮条件")
     h = get_json("/api/health")
     ok(f"health {h}")
+    # 产物名带周期，按服务端当前选中的数据文件确定
+    df = (get_json("/api/overview").get("data_file") or {})
+    KEY = artifact_key(SYMBOL, df.get("timeframe") or TIMEFRAME)
+    ok(f"产物键: {KEY}")
     if not ui_export_enabled():
         fail("按 UI 规则导出按钮应为可点，但实际不满足")
 
@@ -159,7 +166,7 @@ def main() -> None:
     with zipfile.ZipFile(zip_path) as zf:
         names = zf.namelist()
     ok(f"zip 内容: {names}")
-    for must in ["manifest.json", f"checkpoints/ckpt_{SYMBOL}_step_0060.pt"]:
+    for must in ["manifest.json", f"checkpoints/ckpt_{KEY}_step_0060.pt"]:
         if must not in names:
             fail(f"zip 缺少 {must}")
 

@@ -61,6 +61,22 @@
 - **Walk-Forward**: 4 折时间序列切分，每折独立计算年化/Sharpe/MDD
 - **成本压力**: 1x/2x/3x/5x 成本倍数
 
+## 命名规则
+
+单品种策略按「产物键」命名：`best_{交易所前缀}{代码}_{周期}.json`。
+
+- A 股加交易所前缀：`600028 → SH600028`、`000001 → SZ000001`、`430047 → BJ430047`
+- 非 A 股品种不加前缀，只追加周期：`best_EURUSD_H1.json`、`best_XAUUSD_M15.json`
+- 文件名安全化：`.` 换 `_`（`US30.cash` → `best_US30_cash_H1.json`）
+- 周期用项目统一标签：M1 / M5 / M15 / M30 / H1 / H4 / D1 / W1 / MN1
+- 分组策略（`best_group_*.json`、`best_forex.json` 等）不带周期后缀
+
+同一代码不同周期因此各有独立产物，互不覆盖。检查点与训练曲线同规则：
+`checkpoints/ckpt_SH600028_M15_step_0060.pt`、`training_history_SH600028_M15.json`。
+
+旧命名（`best_600028.json`）仍可被读取，用
+`python scripts/migrate_artifact_naming.py --apply` 一次性重命名到新规则。
+
 ## 文件结构
 
 ```
@@ -71,8 +87,9 @@ strategies/
 ├── best_index.json                    # index_v2 策略
 ├── best_metals_comm.json              # metals_comm_v2 策略
 ├── best_group_forex.json              # forex 组策略
-├── best_EURUSD.json                   # EURUSD 单品种
-├── best_USDJPY.json                   # USDJPY 单品种
+├── best_EURUSD_H1.json                # EURUSD 单品种 H1
+├── best_USDJPY_H1.json                # USDJPY 单品种 H1
+├── best_SH600028_M15.json             # 中国石化 15 分钟
 ├── archive/
 │   ├── best_forex_20250705_pre_refactor.json       # forex_v1 策略
 │   ├── best_index_20250705_pre_refactor.json       # index_v1 策略

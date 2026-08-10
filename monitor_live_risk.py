@@ -27,6 +27,7 @@ from data_pipeline.fetcher import MT5DataFetcher
 from model_core.features import MT5FeatureEngineer
 from model_core.vm import StackVM
 from strategy_manager.risk import MT5RiskEngine
+from utils.naming import find_strategy_file, timeframe_from_mt5
 
 
 def _symbols() -> list[str]:
@@ -67,8 +68,9 @@ def _position_map() -> dict[str, list]:
 
 
 def _load_formula(symbol: str) -> list[int] | None:
-    path = Path("strategies") / f"best_{symbol}.json"
-    if not path.exists():
+    timeframe = timeframe_from_mt5(getattr(Config, "TIMEFRAME", None))
+    path = find_strategy_file("strategies", symbol, timeframe)
+    if path is None:
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
     formula = data.get("formula") or data.get("formula_tokens")

@@ -19,7 +19,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     monkeypatch.setattr(progress_mod, "STRATEGIES_DIR", strategies)
     monkeypatch.setattr(sf, "STRATEGIES_DIR", strategies)
-    monkeypatch.setattr(sf, "checkpoint_glob", lambda _symbol: [])
+    monkeypatch.setattr(sf, "checkpoint_glob", lambda _symbol, _timeframe=None: [])
     import web.settings as settings_mod
 
     monkeypatch.setattr(settings_mod, "SETTINGS_PATH", settings_path)
@@ -38,7 +38,7 @@ def test_inspect_strategy_fills_data_file_from_settings(project: Path) -> None:
     parquet.write_bytes(b"PAR1")
     save_settings({"last_data_file": str(parquet.resolve())})
 
-    strat_path = project / "strategies" / "best_XAUUSD.json"
+    strat_path = project / "strategies" / "best_XAUUSD_H1.json"
     strat_path.write_text(
         json.dumps({"symbol": "XAUUSD", "formula": [1, 2, 3], "best_score": 1.5}),
         encoding="utf-8",
@@ -55,8 +55,9 @@ def test_sync_best_writes_data_file(project: Path) -> None:
     parquet.write_bytes(b"PAR1")
     save_settings({"last_data_file": str(parquet.resolve())})
 
-    strat_path = project / "strategies" / "best_XAUUSD.json"
-    strat_path.write_text(
+    # 旧命名（无周期）也要能被同步，并落到带周期的新命名上
+    legacy_path = project / "strategies" / "best_XAUUSD.json"
+    legacy_path.write_text(
         json.dumps(
             {
                 "symbol": "XAUUSD",
@@ -72,5 +73,8 @@ def test_sync_best_writes_data_file(project: Path) -> None:
     assert info is not None
     assert info["data_file"] == str(parquet.resolve())
 
-    saved = json.loads(strat_path.read_text(encoding="utf-8"))
+    new_path = project / "strategies" / "best_XAUUSD_H1.json"
+    saved = json.loads(new_path.read_text(encoding="utf-8"))
     assert saved["data_file"] == str(parquet.resolve())
+    assert saved["timeframe"] == "H1"
+    assert not legacy_path.exists()

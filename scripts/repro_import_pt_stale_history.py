@@ -1,7 +1,7 @@
 """Repro: importing a .pt while stale history exists.
 
 Expected after fix:
-- importing .pt deletes training_history_{symbol}.json
+- importing .pt deletes training_history_{产物键}.json
 - overview current_step matches checkpoint step (not stale history)
 """
 
@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 import sys
 sys.path.insert(0, str(ROOT))
 
+from utils.naming import find_history_file, history_filename
 from web.training_package import build_training_export_zip
 
 API = "http://127.0.0.1:8765"
@@ -26,7 +27,7 @@ SYMBOL = "ADAUSD"
 
 def main() -> None:
     # Ensure stale history exists (do not modify its content here)
-    hist = Path("training_history_ADAUSD.json")
+    hist = find_history_file(ROOT, SYMBOL) or ROOT / history_filename(SYMBOL)
     print("history exists:", hist.exists())
 
     body, name = build_training_export_zip(SYMBOL)

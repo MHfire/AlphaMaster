@@ -31,6 +31,7 @@ from data_pipeline.single_symbol_manager import SingleSymbolDataManager
 from model_core.engine import AlphaEngine
 from model_core.config import ModelConfig
 from model_core.vocab import VOCAB_VERSION
+from utils.naming import find_checkpoints, strategy_filename, timeframe_from_mt5
 
 
 class GroupDataManager:
@@ -65,6 +66,7 @@ class GroupDataManager:
 def save_group_strategy(engine: AlphaEngine, group_name: str, symbols: list[str]):
     """保存分组策略：group 总文件 + 各品种 best_*.json。"""
     pathlib.Path("strategies").mkdir(exist_ok=True)
+    timeframe = timeframe_from_mt5(Config.TIMEFRAME)
 
     # 分组总文件
     gp = pathlib.Path("strategies") / f"best_group_{group_name}.json"
@@ -78,10 +80,11 @@ def save_group_strategy(engine: AlphaEngine, group_name: str, symbols: list[str]
 
     # 各品种文件（runner 按品种名加载）
     for sym in symbols:
-        sp = pathlib.Path("strategies") / f"best_{sym}.json"
+        sp = pathlib.Path("strategies") / strategy_filename(sym, timeframe)
         sp.write_text(json.dumps({
             "vocab_version": VOCAB_VERSION,
             "symbol":        sym,
+            "timeframe":     timeframe,
             "group":         group_name,
             "formula":       engine.best_formula,
             "best_score":    engine.best_score,
@@ -121,15 +124,16 @@ def train_group(fetcher, group_name: str, symbols: list[str], offline: bool):
         print(f"  [跳过] 无有效品种")
         return None
 
+    timeframe = timeframe_from_mt5(Config.TIMEFRAME)
+
     engine = AlphaEngine(data_manager=group_mgr, target_symbol=group_name)
+    engine.timeframe = timeframe
 
     # ── 自动续训：检测最新 checkpoint ────────────────────────────────
-    import glob as _glob
-    ckpt_pattern = str(pathlib.Path("checkpoints") / f"ckpt_{group_name}_step_*.pt")
-    ckpt_files = sorted(_glob.glob(ckpt_pattern))
+    ckpt_files = find_checkpoints("checkpoints", group_name, timeframe)
     start_step = 0
     if ckpt_files:
-        latest_ckpt = ckpt_files[-1]
+        latest_ckpt = str(ckpt_files[-1])
         try:
             start_step = engine.load_checkpoint(latest_ckpt)
             print(f"  [续训] 从 {latest_ckpt} 恢复，start_step={start_step}")

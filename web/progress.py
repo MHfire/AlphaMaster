@@ -11,6 +11,14 @@ import torch
 
 from model_core.config import ModelConfig
 from model_core.vocab import FORMULA_VOCAB
+from utils.naming import (
+    artifact_key,
+    export_filename,
+    find_checkpoints,
+    find_history_file,
+    find_strategy_file,
+    parse_artifact_key,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 CHECKPOINT_DIR = PROJECT_ROOT / "checkpoints"
@@ -21,16 +29,9 @@ def _safe_symbol_tag(symbol: str) -> str:
     return symbol.replace(".", "_")
 
 
-def checkpoint_glob(symbol: str) -> list[Path]:
-    tag = _safe_symbol_tag(symbol)
-    patterns = [
-        f"ckpt_{symbol}_step_*.pt",
-        f"ckpt_{tag}_step_*.pt",
-    ]
-    found: list[Path] = []
-    for pattern in patterns:
-        found.extend(CHECKPOINT_DIR.glob(pattern))
-    return sorted(set(found), key=lambda p: p.stat().st_mtime)
+def checkpoint_glob(symbol: str, timeframe: str | None = None) -> list[Path]:
+    """该品种 + 周期的检查点（按步数升序）；新命名为空时回落到旧命名。"""
+    return find_checkpoints(CHECKPOINT_DIR, symbol, timeframe)
 
 
 def _step_from_name(path: Path) -> int:
@@ -41,6 +42,7 @@ def _step_from_name(path: Path) -> int:
 @dataclass
 class SymbolProgress:
     symbol: str
+    timeframe: str | None
     train_steps: int
     current_step: int
     best_score: float | None
@@ -104,9 +106,9 @@ def _decode_formula(tokens: list[int] | None) -> str | None:
         return str(tokens)
 
 
-def _load_strategy(symbol: str) -> dict[str, Any] | None:
-    path = STRATEGIES_DIR / f"best_{symbol}.json"
-    if not path.exists():
+def _load_strategy(symbol: str, timeframe: str | None = None) -> dict[str, Any] | None:
+    path = find_strategy_file(STRATEGIES_DIR, symbol, timeframe)
+    if path is None:
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -130,10 +132,13 @@ def _pick_training_history(
     return file_history if file_n >= ckpt_n else ckpt_history
 
 
-def get_symbol_progress(symbol: str) -> SymbolProgress:
+def get_symbol_progress(symbol: str, timeframe: str | None = None) -> SymbolProgress:
     train_steps = ModelConfig.TRAIN_STEPS
-    strategy = _load_strategy(symbol)
-    ckpts = checkpoint_glob(symbol)
+    strategy = _load_strategy(symbol, timeframe)
+    if timeframe is None and strategy:
+        # 未显式指定周期时，用策略文件里记录的周期定位检查点/训练曲线
+        timeframe = strategy.get("timeframe")
+    ckpts = checkpoint_glob(symbol, timeframe)
 
     current_step = 0
     best_score = None
@@ -142,9 +147,9 @@ def get_symbol_progress(symbol: str) -> SymbolProgress:
     ckpt_path: str | None = None
     ckpt_mtime: float | None = None
 
-    hist_file = PROJECT_ROOT / f"training_history_{symbol}.json"
+    hist_file = find_history_file(PROJECT_ROOT, symbol, timeframe)
     file_history: dict[str, Any] | None = None
-    if hist_file.exists():
+    if hist_file is not None:
         try:
             file_history = json.loads(hist_file.read_text(encoding="utf-8"))
             steps = file_history.get("step") or []
@@ -180,6 +185,7 @@ def get_symbol_progress(symbol: str) -> SymbolProgress:
 
     return SymbolProgress(
         symbol=symbol,
+        timeframe=timeframe,
         train_steps=train_steps,
         current_step=current_step,
         best_score=best_score,
@@ -193,10 +199,11 @@ def get_symbol_progress(symbol: str) -> SymbolProgress:
     )
 
 
-def get_strategy_for_export(symbol: str) -> dict[str, Any]:
-    data = _load_strategy(symbol)
+def get_strategy_for_export(symbol: str, timeframe: str | None = None) -> dict[str, Any]:
+    data = _load_strategy(symbol, timeframe)
     if not data:
-        raise FileNotFoundError(f"未找到 {symbol} 的策略，请先完成训练")
+        tf_hint = f" {timeframe}" if timeframe else ""
+        raise FileNotFoundError(f"未找到 {symbol}{tf_hint} 的策略，请先完成训练")
     out = dict(data)
     formula = out.get("formula")
     if formula and not out.get("formula_decoded"):
@@ -208,13 +215,10 @@ def build_strategy_export_filename(
     symbol: str,
     step: int,
     score: float | None,
+    timeframe: str | None = None,
 ) -> str:
-    """e.g. strategy_ADAUSD_step0084_score2.4021.json"""
-    safe = symbol.replace(".", "_")
-    step_part = f"step{max(0, int(step)):04d}"
-    if score is not None:
-        return f"strategy_{safe}_{step_part}_score{float(score):.4f}.json"
-    return f"strategy_{safe}_{step_part}.json"
+    """e.g. strategy_SH600028_M15_step0084_score2.4021.json"""
+    return export_filename(symbol, timeframe, step, score)
 
 
 def list_strategies() -> list[dict[str, Any]]:
@@ -227,10 +231,14 @@ def list_strategies() -> list[dict[str, Any]]:
         except (json.JSONDecodeError, OSError):
             continue
         formula = data.get("formula")
+        stem_symbol, stem_tf = parse_artifact_key(path.stem.replace("best_", "", 1))
+        symbol = data.get("symbol") or stem_symbol
+        timeframe = data.get("timeframe") or stem_tf
         rows.append({
             "file": path.name,
-            "symbol": data.get("symbol") or path.stem.replace("best_", "", 1),
-            "timeframe": data.get("timeframe"),
+            "key": artifact_key(symbol, timeframe),
+            "symbol": symbol,
+            "timeframe": timeframe,
             "best_score": data.get("best_score"),
             "formula_decoded": data.get("formula_decoded") or _decode_formula(formula),
             "train_steps": data.get("train_steps"),

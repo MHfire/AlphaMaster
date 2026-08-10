@@ -8,7 +8,6 @@ train_file.py — 从单个 Parquet K 线文件训练
 """
 from __future__ import annotations
 
-import glob as _glob
 import json
 import pathlib
 import sys
@@ -26,6 +25,15 @@ from data_pipeline.parquet_manager import ParquetDataManager, inspect_parquet_fi
 from model_core.config import ModelConfig
 from model_core.engine import AlphaEngine
 from model_core.vocab import VOCAB_VERSION
+from utils.naming import (
+    checkpoint_pattern,
+    find_checkpoints,
+    find_strategy_file,
+    history_filename,
+    legacy_checkpoint_patterns,
+    legacy_history_filenames,
+    strategy_filename,
+)
 
 
 def train_from_file(data_file: str, *, from_scratch: bool = False) -> AlphaEngine | None:
@@ -60,30 +68,37 @@ def train_from_file(data_file: str, *, from_scratch: bool = False) -> AlphaEngin
     engine.mode = "parquet_file"
     engine.train_steps = ModelConfig.TRAIN_STEPS
 
-    ckpt_pattern = str(pathlib.Path("checkpoints") / f"ckpt_{symbol}_step_*.pt")
-    ckpt_files = sorted(_glob.glob(ckpt_pattern))
+    ckpt_files = find_checkpoints("checkpoints", symbol, timeframe)
     start_step = 0
 
     if from_scratch:
         removed = 0
-        for p in ckpt_files:
-            try:
-                pathlib.Path(p).unlink(missing_ok=True)
-                removed += 1
-            except OSError as e:
-                print(f"  [警告] 无法删除检查点 {p}: {e}")
-        hist_path = pathlib.Path(f"training_history_{symbol}.json")
-        if hist_path.exists():
-            try:
-                hist_path.unlink()
-            except OSError:
-                pass
+        for pattern in (
+            checkpoint_pattern(symbol, timeframe),
+            *legacy_checkpoint_patterns(symbol),
+        ):
+            for p in pathlib.Path("checkpoints").glob(pattern):
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except OSError as e:
+                    print(f"  [警告] 无法删除检查点 {p}: {e}")
+        for name in (
+            history_filename(symbol, timeframe),
+            *legacy_history_filenames(symbol),
+        ):
+            hist_path = pathlib.Path(name)
+            if hist_path.exists():
+                try:
+                    hist_path.unlink()
+                except OSError:
+                    pass
         print(f"  [重新训练] 已清除 {removed} 个检查点，从第 0 步开始")
         # 保留已有最优策略作为分数下限，避免开局弱公式覆盖 strategies/best_*.json
-        _seed_best_from_strategy(engine, symbol)
+        _seed_best_from_strategy(engine, symbol, timeframe)
         ckpt_files = []
     elif ckpt_files:
-        latest = ckpt_files[-1]
+        latest = str(ckpt_files[-1])
         try:
             start_step = engine.load_checkpoint(latest)
             print(f"  [续训] 从 {latest} 恢复，起始步={start_step}")
@@ -96,7 +111,7 @@ def train_from_file(data_file: str, *, from_scratch: bool = False) -> AlphaEngin
         return engine
 
     if start_step == 0 and not from_scratch:
-        hist_path = pathlib.Path(f"training_history_{symbol}.json")
+        hist_path = pathlib.Path(history_filename(symbol, timeframe))
         if hist_path.exists():
             hist_path.unlink()
         print("  [新训] 从第 0 步开始")
@@ -109,10 +124,12 @@ def train_from_file(data_file: str, *, from_scratch: bool = False) -> AlphaEngin
     return engine
 
 
-def _seed_best_from_strategy(engine: AlphaEngine, symbol: str) -> None:
-    """把已有 best_{symbol}.json 当作重新训练的分数下限。"""
-    path = pathlib.Path("strategies") / f"best_{symbol}.json"
-    if not path.exists():
+def _seed_best_from_strategy(
+    engine: AlphaEngine, symbol: str, timeframe: str | None = None
+) -> None:
+    """把已有 best_{产物键}.json 当作重新训练的分数下限。"""
+    path = find_strategy_file("strategies", symbol, timeframe)
+    if path is None:
         return
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -132,17 +149,19 @@ def _seed_best_from_strategy(engine: AlphaEngine, symbol: str) -> None:
 
 
 def _save_strategy(engine: AlphaEngine, symbol: str, timeframe: str, data_file: str) -> None:
-    path = pathlib.Path("strategies") / f"best_{symbol}.json"
+    path = pathlib.Path("strategies") / strategy_filename(symbol, timeframe)
     path.parent.mkdir(exist_ok=True)
+    # 旧命名策略文件尚未迁移时也要参与比分，避免被更弱结果顶掉
+    existing = path if path.exists() else find_strategy_file("strategies", symbol, timeframe)
     # 若磁盘上已有更高分，不要用更弱结果覆盖
-    if path.exists() and engine.best_formula is not None:
+    if existing is not None and engine.best_formula is not None:
         try:
-            old = json.loads(path.read_text(encoding="utf-8"))
+            old = json.loads(existing.read_text(encoding="utf-8"))
             old_score = old.get("best_score")
             if old_score is not None and float(old_score) > float(engine.best_score):
                 print(
                     f"  [策略] 保留磁盘更优结果 {float(old_score):.4f} "
-                    f"> 本次 {float(engine.best_score):.4f}，未覆盖 {path}"
+                    f"> 本次 {float(engine.best_score):.4f}，未覆盖 {existing}"
                 )
                 merged = dict(old)
                 for key, val in (
@@ -154,11 +173,11 @@ def _save_strategy(engine: AlphaEngine, symbol: str, timeframe: str, data_file: 
                     if val is not None and not merged.get(key):
                         merged[key] = val
                 if merged != old:
-                    path.write_text(
+                    existing.write_text(
                         json.dumps(merged, indent=2, ensure_ascii=False),
                         encoding="utf-8",
                     )
-                    print(f"  [策略] 已补全数据路径等元数据: {path}")
+                    print(f"  [策略] 已补全数据路径等元数据: {existing}")
                 return
         except (json.JSONDecodeError, OSError, TypeError, ValueError):
             pass

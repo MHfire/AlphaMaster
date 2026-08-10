@@ -1,5 +1,5 @@
 """
-generate_factor_equity_curves.py — 各品种 best_{symbol}.json 因子深度回测 + 资金曲线
+generate_factor_equity_curves.py — 各品种 best_{品种}_{周期}.json 因子深度回测 + 资金曲线
 
 数据：D:\\K线数据 离线 H1（可用 --mt5 连 MT5 增量更新）
 输出：backtest_output/equity_{symbol}.png
@@ -31,6 +31,7 @@ from model_core.features import MT5FeatureEngineer
 from model_core.vocab import FORMULA_VOCAB, VOCAB_VERSION
 from model_core.vm import StackVM
 from strategy_manager.signal import compute_target_positions_stateless
+from utils.naming import parse_artifact_key
 
 _H1_PER_YEAR = 6240
 OUTPUT_DIR = Path("backtest_output")
@@ -88,7 +89,7 @@ def load_best(path: Path) -> dict | None:
     sym = data.get("symbol")
     if not sym:
         m = re.match(r"best_(.+)\.json", path.name)
-        sym = m.group(1) if m else None
+        sym = parse_artifact_key(m.group(1))[0] if m else None
     if not sym or sym in SKIP_STEMS:
         return None
     tokens = [int(t) for t in formula]

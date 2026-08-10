@@ -14,6 +14,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from utils.naming import find_checkpoints, find_history_file, history_filename  # noqa: E402
+
 API = "http://127.0.0.1:8766"
 PORT = 8766
 
@@ -274,6 +276,7 @@ def test_training_io(symbol: str) -> Path | None:
         mgr = ParquetDataManager(data_file)
         mgr.load()
         eng = AlphaEngine(data_manager=mgr, target_symbol=symbol)
+        eng.timeframe = mgr.timeframe
         eng.training_history = {
             "step": [0, 1],
             "best_score": [0.1, 0.2],
@@ -283,7 +286,7 @@ def test_training_io(symbol: str) -> Path | None:
         eng.best_score = 0.2
         eng.best_formula = [1, 2, 3]
         eng.save_checkpoint(2)
-        (ROOT / f"training_history_{symbol}.json").write_text(
+        (ROOT / history_filename(symbol, mgr.timeframe)).write_text(
             json.dumps(eng.training_history, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
@@ -303,7 +306,7 @@ def test_training_io(symbol: str) -> Path | None:
     else:
         ok("zip manifest", f"{len(names)} files")
 
-    for p in (ROOT / "checkpoints").glob(f"ckpt_{symbol}_step_*.pt"):
+    for p in find_checkpoints(ROOT / "checkpoints", symbol):
         p.unlink()
     st, body = post_file("/api/training/import", zip_path, f"?symbol={symbol}")
     if st != 200 or not body.get("ok"):
@@ -393,7 +396,7 @@ def test_training_live(data_file: str, symbol: str) -> None:
     else:
         warn("training stop", f"state={state}")
 
-    hist_file = ROOT / f"training_history_{symbol}.json"
+    hist_file = find_history_file(ROOT, symbol) or ROOT / history_filename(symbol)
     if hist_file.exists():
         hist = json.loads(hist_file.read_text(encoding="utf-8"))
         n = len(hist.get("step") or [])

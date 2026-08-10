@@ -79,7 +79,7 @@ AlphaMaster/
 ├── strategy_manager/    # 实盘信号与仓位逻辑（与回测口径一致）
 ├── execution/           # MT5 下单接口
 ├── backtest_viz/        # 回测引擎与图表
-├── strategies/          # best_{symbol}.json 策略文件
+├── strategies/          # best_{品种}_{周期}.json 策略文件
 ├── checkpoints/         # 训练检查点
 ├── run_web.py           # 启动 Web 控制台
 ├── train_file.py        # CLI：从单个 Parquet 训练
@@ -114,7 +114,13 @@ python train_file.py --data-file D:\K线数据\BTCUSDT_H1.parquet
 python train_file.py --data-file D:\K线数据\BTCUSDT_H1.parquet --from-scratch
 ```
 
-策略输出默认在 `strategies/best_{symbol}.json`。
+策略输出默认在 `strategies/best_{品种}_{周期}.json`，A 股带交易所前缀，
+例如 `strategies/best_SH600028_M15.json`、`strategies/best_BTCUSDT_H1.json`。
+检查点与训练曲线同规则：`checkpoints/ckpt_SH600028_M15_step_0060.pt`、
+`training_history_SH600028_M15.json`。这样同一代码换周期训练不会互相覆盖。
+
+旧版按品种命名的产物（`best_600028.json`）仍能被读取；执行
+`python scripts/migrate_artifact_naming.py`（预演）、加 `--apply` 完成重命名。
 
 ---
 

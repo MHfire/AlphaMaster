@@ -21,7 +21,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 def test_load_settings_recovers_missing_temp_path(project: Path) -> None:
     parquet = project / "XAUUSD_H1.parquet"
     parquet.write_bytes(b"PAR1")
-    strat = project / "strategies" / "best_XAUUSD.json"
+    strat = project / "strategies" / "best_XAUUSD_H1.json"
     strat.write_text(
         json.dumps({"symbol": "XAUUSD", "data_file": str(parquet.resolve())}),
         encoding="utf-8",

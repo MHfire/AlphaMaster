@@ -22,6 +22,7 @@ from data_pipeline.parquet_manager import inspect_parquet_file
 from model_core.config import ModelConfig
 from web.file_dialog import pick_parquet_file, pick_strategy_file
 from web.progress import (
+    STRATEGIES_DIR,
     get_symbol_progress,
     get_strategy_for_export,
     invalidate_checkpoint_cache,
@@ -40,7 +41,6 @@ from web.settings import load_settings, save_settings
 from web.strategy_file import (
     inspect_strategy_file,
     resolve_strategy_file,
-    strategy_path_for_symbol,
     sync_best_strategy_for_symbol,
 )
 from web.training_manager import training_manager
@@ -195,15 +195,19 @@ def _strategy_context() -> dict[str, Any]:
     settings = load_settings()
     data_file = settings.get("last_data_file") or ""
     train_symbol = None
+    train_timeframe = None
     if data_file:
         try:
-            train_symbol = inspect_parquet_file(data_file).get("symbol")
+            info = inspect_parquet_file(data_file)
+            train_symbol = info.get("symbol")
+            train_timeframe = info.get("timeframe")
         except Exception:
             pass
 
     resolved = resolve_strategy_file(
         settings.get("last_strategy_file") or "",
         train_symbol,
+        train_timeframe,
     )
     strategy_info = None
     if resolved:
@@ -222,6 +226,7 @@ def _strategy_context() -> dict[str, Any]:
         "last_strategy_file": resolved,
         "strategy_file": strategy_info,
         "train_symbol": train_symbol,
+        "train_timeframe": train_timeframe,
     }
 
 
@@ -268,6 +273,31 @@ def _resolve_train_symbol(symbol: str | None = None) -> str | None:
         return None
 
 
+def _resolve_train_timeframe(
+    symbol: str | None = None,
+    timeframe: str | None = None,
+) -> str | None:
+    """定位产物用的周期：显式参数 > 当前训练任务 > 上次选择的数据文件。"""
+    if timeframe and timeframe.strip():
+        return timeframe.strip()
+
+    job = training_manager.status().get("job") or {}
+    job_symbol = str(job.get("symbol") or "")
+    if job.get("timeframe") and (not symbol or job_symbol == symbol):
+        return str(job["timeframe"])
+
+    data_file = load_settings().get("last_data_file") or ""
+    if not data_file:
+        return None
+    try:
+        info = inspect_parquet_file(data_file)
+    except Exception:
+        return None
+    if symbol and info.get("symbol") != symbol:
+        return None
+    return info.get("timeframe")
+
+
 def _wait_training_idle(timeout_s: float = 5.0) -> None:
     import time
 
@@ -282,6 +312,7 @@ def _wait_training_idle(timeout_s: float = 5.0) -> None:
 def _sync_and_persist_best_strategy(
     symbol: str,
     *,
+    timeframe: str | None = None,
     data_file_hint: str | None = None,
 ) -> dict[str, Any] | None:
     invalidate_checkpoint_cache()
@@ -292,7 +323,11 @@ def _sync_and_persist_best_strategy(
             hint = job.get("data_file") or None
     if not hint:
         hint = load_settings().get("last_data_file") or None
-    info = sync_best_strategy_for_symbol(symbol, data_file_hint=hint)
+    info = sync_best_strategy_for_symbol(
+        symbol,
+        timeframe=_resolve_train_timeframe(symbol, timeframe),
+        data_file_hint=hint,
+    )
     if info:
         save_settings({"last_strategy_file": info["strategy_file"]})
     return info
@@ -465,18 +500,25 @@ def api_browse_strategy_file() -> dict[str, Any]:
 
 @app.post("/api/strategy-file/sync-best")
 @app.get("/api/strategy-file/sync-best")
-def api_sync_best_strategy(symbol: str | None = None) -> dict[str, Any]:
+def api_sync_best_strategy(
+    symbol: str | None = None,
+    timeframe: str | None = None,
+) -> dict[str, Any]:
     sym = _resolve_train_symbol(symbol)
     if not sym:
         raise HTTPException(400, "请先选择训练数据文件或指定品种")
-    info = _sync_and_persist_best_strategy(sym)
+    info = _sync_and_persist_best_strategy(sym, timeframe=timeframe)
     if not info:
         raise HTTPException(404, f"未找到 {sym} 的可用策略")
     return {"ok": True, **info}
 
 
-def _progress_with_live_step(symbol: str, active: bool) -> dict[str, Any]:
-    p = get_symbol_progress(symbol)
+def _progress_with_live_step(
+    symbol: str,
+    active: bool,
+    timeframe: str | None = None,
+) -> dict[str, Any]:
+    p = get_symbol_progress(symbol, timeframe)
     current_step = p.current_step
     if active:
         live = training_manager.parse_step_from_log()
@@ -494,6 +536,7 @@ def _progress_with_live_step(symbol: str, active: bool) -> dict[str, Any]:
             val_score = None
     return {
         "symbol": p.symbol,
+        "timeframe": p.timeframe,
         "current_step": current_step,
         "train_steps": train_steps,
         "progress_pct": round(progress_pct, 1),
@@ -516,7 +559,9 @@ def _attach_training_time(
 ) -> dict[str, Any] | None:
     if not row or not symbol:
         return row
-    summary = get_training_time_summary(symbol, job=job, active=active)
+    summary = get_training_time_summary(
+        symbol, timeframe=row.get("timeframe"), job=job, active=active
+    )
     row = dict(row)
     row["session_seconds"] = summary.session_seconds
     row["history_total_seconds"] = summary.history_total_seconds
@@ -538,9 +583,12 @@ def api_overview() -> dict[str, Any]:
         try:
             file_info = inspect_parquet_file(data_file)
             sym = file_info.get("symbol")
-            row = _progress_with_live_step(sym, active=False)
+            row = _progress_with_live_step(
+                sym, active=False, timeframe=file_info.get("timeframe")
+            )
             progress = {
                 "symbol": row["symbol"],
+                "timeframe": row.get("timeframe"),
                 "status": row["status"],
                 "current_step": row["current_step"],
                 "train_steps": row["train_steps"],
@@ -559,9 +607,10 @@ def api_overview() -> dict[str, Any]:
 
     if job and job.get("symbol") and active:
         sym = job["symbol"]
-        row = _progress_with_live_step(sym, active=True)
+        row = _progress_with_live_step(sym, active=True, timeframe=job.get("timeframe"))
         progress = {
             "symbol": row["symbol"],
+            "timeframe": row.get("timeframe"),
             "status": "running_job",
             "current_step": row["current_step"],
             "train_steps": row["train_steps"],
@@ -582,10 +631,11 @@ def api_overview() -> dict[str, Any]:
 
 
 @app.get("/api/symbols/{symbol}")
-def api_symbol(symbol: str) -> dict[str, Any]:
-    p = get_symbol_progress(symbol)
+def api_symbol(symbol: str, timeframe: str | None = None) -> dict[str, Any]:
+    p = get_symbol_progress(symbol, _resolve_train_timeframe(symbol, timeframe))
     return {
         "symbol": p.symbol,
+        "timeframe": p.timeframe,
         "status": p.status,
         "current_step": p.current_step,
         "train_steps": p.train_steps,
@@ -606,22 +656,25 @@ def api_strategies() -> dict[str, Any]:
 
 
 @app.get("/api/strategies/{symbol}/export")
-def api_export_strategy(symbol: str):
+def api_export_strategy(symbol: str, timeframe: str | None = None):
     import json
 
     from fastapi.responses import Response
 
+    tf = _resolve_train_timeframe(symbol, timeframe)
     try:
-        payload = get_strategy_for_export(symbol)
+        payload = get_strategy_for_export(symbol, tf)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    progress = get_symbol_progress(symbol)
+    progress = get_symbol_progress(symbol, tf)
     step = progress.current_step
     score = payload.get("best_score")
     if score is None:
         score = progress.strategy_score if progress.strategy_score is not None else progress.best_score
-    filename = build_strategy_export_filename(symbol, step, score)
+    filename = build_strategy_export_filename(
+        symbol, step, score, payload.get("timeframe") or progress.timeframe
+    )
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     return Response(
         content=body,
@@ -633,11 +686,13 @@ def api_export_strategy(symbol: str):
 
 
 @app.get("/api/training/{symbol}/export")
-def api_export_training(symbol: str):
+def api_export_training(symbol: str, timeframe: str | None = None):
     from fastapi.responses import Response
 
     try:
-        body, zip_name = build_training_export_zip(symbol)
+        body, zip_name = build_training_export_zip(
+            symbol, _resolve_train_timeframe(symbol, timeframe)
+        )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -654,6 +709,7 @@ def api_export_training(symbol: str):
 async def api_import_training(
     file: UploadFile = File(...),
     symbol: str | None = Query(None, description="当前选择的品种，用于校验导入包是否一致"),
+    timeframe: str | None = Query(None, description="当前选择的周期，旧格式导入包据此归位"),
 ) -> dict[str, Any]:
     if training_manager.status().get("active"):
         raise HTTPException(409, "训练进行中，请先停止再导入")
@@ -667,6 +723,7 @@ async def api_import_training(
             raw,
             file.filename or "upload.zip",
             expected_symbol=symbol or None,
+            expected_timeframe=_resolve_train_timeframe(symbol, timeframe),
         )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
@@ -714,6 +771,7 @@ def api_training_stop() -> dict[str, Any]:
         _wait_training_idle()
         strategy_file = _sync_and_persist_best_strategy(
             symbol,
+            timeframe=job.get("timeframe"),
             data_file_hint=data_file_hint,
         )
     return {
@@ -999,9 +1057,9 @@ def api_realtime_strategies() -> dict[str, Any]:
     rows = []
     for s in list_strategies():
         sym = s.get("symbol")
-        if not sym:
+        if not sym or not s.get("file"):
             continue
-        path = strategy_path_for_symbol(sym)
+        path = STRATEGIES_DIR / str(s["file"])
         if not path.exists():
             continue
         rows.append(

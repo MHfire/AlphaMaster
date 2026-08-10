@@ -22,7 +22,8 @@ import matplotlib.pyplot as plt
 sys.path.insert(0, str(Path(__file__).parent))
 
 from config import Config
-from data_pipeline.parquet_manager import ParquetDataManager
+from data_pipeline.parquet_manager import ParquetDataManager, parse_parquet_filename
+from utils.naming import find_strategy_file, parse_artifact_key
 from backtest_viz import BacktestEngine
 from model_core.vocab import FORMULA_VOCAB, VOCAB_VERSION
 from model_core.vm import StackVM
@@ -362,12 +363,15 @@ def main():
         sym = data.get("symbol")
         if not sym:
             stem = Path(strategy_file).stem
+            rest = None
             if stem.startswith("best_"):
-                sym = stem.replace("best_", "", 1)
+                rest = stem.replace("best_", "", 1)
             elif stem.startswith("strategy_"):
-                # strategy_ADAUSD_step0084_score2.4021 / strategy_ADAUSD (1)
-                rest = stem.replace("strategy_", "", 1)
-                sym = rest.split("_step")[0].split(" ")[0]
+                # strategy_SH600028_M15_step0084_score2.4021 / strategy_ADAUSD (1)
+                rest = stem.replace("strategy_", "", 1).split("_step")[0].split(" ")[0]
+            if rest:
+                # 文件名形如 best_SH600028_M15：去掉周期后缀只留品种
+                sym = parse_artifact_key(rest)[0]
         if not sym:
             print("[ERROR] 策略文件未包含 symbol，且无法从文件名识别"); sys.exit(1)
         symbol_formulas = {sym: data["formula"]}
@@ -385,10 +389,17 @@ def main():
         symbol_formulas = {sym: data["formula"] for sym in Config.SYMBOLS}
         print("  模式: 单公式（所有品种共用）")
     else:
+        # 策略按「品种 + 周期」保存：优先用 --data-file 的周期定位，找不到再回落旧命名
+        arg_timeframe = None
+        if data_file_arg:
+            try:
+                arg_timeframe = parse_parquet_filename(data_file_arg)[1]
+            except ValueError:
+                arg_timeframe = None
         symbol_formulas = {}
         for sym in Config.SYMBOLS:
-            path = Path("strategies") / f"best_{sym}.json"
-            data = load_strategy(path)
+            path = find_strategy_file("strategies", sym, arg_timeframe)
+            data = load_strategy(path) if path else None
             if data is None:
                 print(f"  [缺失] {sym}")
                 continue

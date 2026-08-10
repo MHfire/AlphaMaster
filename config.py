@@ -64,7 +64,8 @@ class Config:
     #      模型被白银主导，黄金信号被淹没
     #   3. 指数组无效探索：5个美股指数相关性>0.85，截面空间狭窄，19次重启后仍是beta
     #   4. 单品种策略更纯粹：因子只针对一种资产特征，实盘也更容易管理
-    # 每个品种独立训练，checkpoint 按 ckpt_{symbol}_step_{N}.pt 保存。
+    # 每个品种独立训练，checkpoint 按 ckpt_{品种}_{周期}_step_{N}.pt 保存
+    # （A 股带交易所前缀，如 ckpt_SH600028_M15_step_0060.pt）。
     TRAINABLE_SYMBOLS = [
         # 外汇（各8年数据，24h连续交易）
         "EURUSD",
