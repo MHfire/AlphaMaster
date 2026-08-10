@@ -148,6 +148,31 @@ def _seed_best_from_strategy(
         print(f"  [警告] 已有策略无法用作下限: {e}")
 
 
+def _existing_calibration(
+    path: pathlib.Path | None, formula: list[int] | None
+) -> dict | None:
+    """读出旧策略文件里的概率校准表，仅当公式没变时才复用。
+
+    校准表是「这条公式的因子值 → 上涨概率」，换了公式就完全对不上号，
+    宁可没有概率也不能把上一条公式的分档硬套到新因子上。
+    """
+    if path is None or not path.exists() or not formula:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    try:
+        if [int(t) for t in (data.get("formula") or [])] != [int(t) for t in formula]:
+            return None
+    except (TypeError, ValueError):
+        return None
+    cal = data.get("calibration")
+    return cal if isinstance(cal, dict) and cal.get("bins") else None
+
+
 def _save_strategy(engine: AlphaEngine, symbol: str, timeframe: str, data_file: str) -> None:
     path = pathlib.Path("strategies") / strategy_filename(symbol, timeframe)
     path.parent.mkdir(exist_ok=True)
@@ -194,6 +219,10 @@ def _save_strategy(engine: AlphaEngine, symbol: str, timeframe: str, data_file: 
         "best_score": engine.best_score,
         "train_steps": ModelConfig.TRAIN_STEPS,
     }
+    # 训练跑满时 engine 已生成校准表；中途退出则没有，此时保留文件里的旧表
+    calibration = engine.calibration or _existing_calibration(existing, engine.best_formula)
+    if calibration:
+        data["calibration"] = calibration
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"  策略已保存: {path}")
 

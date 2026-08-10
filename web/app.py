@@ -97,6 +97,8 @@ class StartBacktestRequest(BaseModel):
     strategy_file: str
     commission_pct: float | None = None
     slippage_pct: float | None = None
+    # "trade" 交易回测（资金曲线/夏普）；"forecast" 预测体检（命中率/IC/校准）
+    mode: str = "forecast"
 
 
 class AddWatchRequest(BaseModel):
@@ -791,16 +793,24 @@ _METRIC_KEYS = (
 )
 
 
-def _load_backtest_report() -> dict[str, Any] | None:
+def _read_report_json(filename: str) -> dict[str, Any] | None:
     import json
 
-    report_path = BACKTEST_OUTPUT_DIR / "multi_factor_report.json"
+    report_path = BACKTEST_OUTPUT_DIR / filename
     if not report_path.exists():
         return None
     try:
         return json.loads(report_path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
         return None
+
+
+def _load_backtest_report() -> dict[str, Any] | None:
+    return _read_report_json("multi_factor_report.json")
+
+
+def _load_forecast_report() -> dict[str, Any] | None:
+    return _read_report_json("forecast_report.json")
 
 
 def _backtest_focus_symbol(symbol: str | None = None) -> str | None:
@@ -816,11 +826,11 @@ def _backtest_focus_symbol(symbol: str | None = None) -> str | None:
     if strat.get("symbol"):
         return str(strat["symbol"])
 
-    report = _load_backtest_report()
-    if report:
-        keys = list((report.get("symbols") or {}).keys())
-        if len(keys) == 1:
-            return keys[0]
+    for report in (_load_forecast_report(), _load_backtest_report()):
+        if report:
+            keys = list((report.get("symbols") or {}).keys())
+            if len(keys) == 1:
+                return keys[0]
     return None
 
 
@@ -945,6 +955,7 @@ def api_backtest_start(req: StartBacktestRequest) -> dict[str, Any]:
             data_file=data_file,
             commission_pct=commission,
             slippage_pct=slippage,
+            mode=req.mode,
         )
     except RuntimeError as e:
         raise HTTPException(409, str(e)) from e
@@ -967,6 +978,22 @@ def api_backtest_report(symbol: str | None = None) -> dict[str, Any]:
         "available": report is not None,
         "report": report,
         "charts": _list_backtest_charts(focus),
+        "focus_symbol": focus,
+    }
+
+
+@app.get("/api/backtest/forecast")
+def api_backtest_forecast(symbol: str | None = None) -> dict[str, Any]:
+    """预测体检报告：命中率、IC 衰减、分层单调性、概率校准、regime 分组。"""
+    report = _load_forecast_report()
+    focus = _backtest_focus_symbol(symbol)
+    if report and focus:
+        symbols = report.get("symbols") or {}
+        if focus in symbols:
+            report = {**report, "focus_symbol": focus, "symbols": {focus: symbols[focus]}}
+    return {
+        "available": report is not None,
+        "report": report,
         "focus_symbol": focus,
     }
 

@@ -6,6 +6,7 @@ import os
 import pathlib
 import random
 import sys
+import time
 
 import torch
 
@@ -273,6 +274,8 @@ class AlphaEngine:
         self.best_score   = -float('inf')
         self.best_formula = None
         self._best_snapshot: dict | None = None
+        # 「因子值 → 上涨概率」映射表，训练末尾用验证段样本生成一次
+        self.calibration: dict | None = None
 
         self.training_history = {
             'step': [], 'avg_reward': [], 'best_score': [], 'val_score': [], 'stable_rank': []
@@ -373,17 +376,17 @@ class AlphaEngine:
                             fold["train_start"], fold["train_end"],
                             fold["val_start"],   fold["val_end"],
                         )
-                        ic_m, _ = AlphaEngine._compute_ic(
+                        ic_m, _ = AlphaEngine._ic_pair(
                             res[:, fold["train_start"]:fold["train_end"]],
                             t_ret[:, fold["train_start"]:fold["train_end"]],
                         )
-                        tr_adj = AlphaEngine._apply_ic_gate(tr_sc, ic_m)
+                        tr_adj = AlphaEngine._maybe_ic_gate(tr_sc, ic_m)
                         fold_tr.append(ModelConfig.REWARD_ALPHA * tr_adj)
-                        ic_v, _ = AlphaEngine._compute_ic(
+                        ic_v, _ = AlphaEngine._ic_pair(
                             res[:, fold["val_start"]:fold["val_end"]],
                             t_ret[:, fold["val_start"]:fold["val_end"]],
                         )
-                        vl_adj = AlphaEngine._apply_ic_gate(vl_sc, ic_v)
+                        vl_adj = AlphaEngine._maybe_ic_gate(vl_sc, ic_v)
                         fold_vl.append(vl_adj)
                         fold_ic.append(ic_m.item())
                     train_score = torch.stack(fold_tr).mean()
@@ -393,22 +396,22 @@ class AlphaEngine:
                     T_total = res.shape[1]
                     split_pt = max(int(T_total * 0.8), T_total - 100)
                     train_score, _ = self.bt.evaluate(res, {}, t_ret)
-                    ic_m0, _ = AlphaEngine._compute_ic(res, t_ret)
-                    train_score = AlphaEngine._apply_ic_gate(
+                    ic_m0, _ = AlphaEngine._ic_pair(res, t_ret)
+                    train_score = AlphaEngine._maybe_ic_gate(
                         ModelConfig.REWARD_ALPHA * train_score, ic_m0
                     )
                     if split_pt < T_total - 1:
                         vl_sc, _ = self.bt.evaluate_fold(
                             res, t_ret, 0, split_pt, split_pt, T_total,
                         )
-                        ic_v0, _ = AlphaEngine._compute_ic(
+                        ic_v0, _ = AlphaEngine._ic_pair(
                             res[:, split_pt:], t_ret[:, split_pt:],
                         )
-                        val_score = AlphaEngine._apply_ic_gate(vl_sc, ic_v0)
+                        val_score = AlphaEngine._maybe_ic_gate(vl_sc, ic_v0)
                     else:
                         val_score = train_score
                     ic_i = ic_m0.item()
-                ic_full, ic_stab_full = AlphaEngine._compute_ic(res, t_ret)
+                ic_full, ic_stab_full = AlphaEngine._ic_pair(res, t_ret)
 
             # 惩罚（纯函数，线程安全）
             reward = train_score
@@ -441,6 +444,61 @@ class AlphaEngine:
                     'error': f'{type(e).__name__}: {e}'}
 
     # ── IC computation ────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _check_factor_health(res: torch.Tensor) -> tuple[bool, str, str]:
+        """冠军候选的健康度门控。
+
+        交易模式看仓位暴露度：把因子过一遍中性带后如果几乎不持仓，说明信号
+        再准也无从获利。预测模式没有仓位概念，改看因子分布本身有没有区分度——
+        近似常数、或绝大多数取值挤在一点上的因子，即使 IC 侥幸为正也无法
+        分出「哪些时刻更可能涨」，做不出分层和概率校准。
+
+        Returns:
+            (是否通过, 用于日志的指标描述, 未通过原因的短标签)
+        """
+        if ModelConfig.REWARD_MODE != "forecast":
+            exposure = compute_target_positions_stateless(res).abs().mean().item()
+            detail = f"暴露度={exposure:.1%}"
+            if exposure < 0.05:
+                return False, detail, "稀疏跳过"
+            return True, detail, ""
+
+        flat = res.flatten().float()
+        std = flat.std().item()
+        if std < ModelConfig.FORECAST_MIN_FACTOR_STD:
+            return False, f"标准差={std:.2e}", "因子近似常数跳过"
+
+        # 分位差过窄 = 取值挤在一点上，分十档时档位边界重合，分层与概率校准失效。
+        q = torch.quantile(
+            flat, torch.tensor([0.1, 0.9], dtype=flat.dtype, device=flat.device)
+        )
+        spread = (q[1] - q[0]).item() / (std + 1e-12)
+        detail = f"P10-P90/标准差={spread:.2f}"
+        if spread < ModelConfig.FORECAST_MIN_FACTOR_SPREAD:
+            return False, detail, "因子区分度不足跳过"
+        return True, detail, ""
+
+    @staticmethod
+    def _ic_pair(factor: torch.Tensor, target_ret: torch.Tensor
+                 ) -> tuple[torch.Tensor, torch.Tensor]:
+        """按当前奖励模式取 (IC均值, IC稳定性)。
+
+        forecast 模式用 MT5Backtest 里那套对齐正确、按时间分段的实现：
+        _compute_ic 把 factor[t] 对到 target_ret[t+1]（错开一根），且稳定性是
+        跨品种算的——单只股票训练时恒等于 ±3，没有信息量。交易模式沿用旧口径
+        以免改变既有策略的评分。
+        """
+        if ModelConfig.REWARD_MODE == "forecast":
+            from .backtest import MT5Backtest
+            dev = factor.device
+            return (
+                torch.tensor(MT5Backtest._forecast_ic(factor, target_ret),
+                             dtype=torch.float32, device=dev),
+                torch.tensor(MT5Backtest._forecast_ic_stability(factor, target_ret),
+                             dtype=torch.float32, device=dev),
+            )
+        return AlphaEngine._compute_ic(factor, target_ret)
 
     @staticmethod
     def _compute_ic(factor: torch.Tensor, target_ret: torch.Tensor
@@ -494,6 +552,17 @@ class AlphaEngine:
         elif ic_val < -t:
             return reward * ModelConfig.IC_NEG_MULT
         return reward
+
+    @staticmethod
+    def _maybe_ic_gate(reward: torch.Tensor, ic_mean) -> torch.Tensor:
+        """交易模式下施加 IC 门控；forecast 模式下不施加。
+
+        预测模式的得分本身就以 IC 为主项（权重 0.35）并已含 IC 稳定性，
+        再乘一次 IC 门控等于对同一个信号重复计价，还会把连续得分打成台阶。
+        """
+        if ModelConfig.REWARD_MODE == "forecast":
+            return reward
+        return AlphaEngine._apply_ic_gate(reward, ic_mean)
 
 
     # ── Elite pool ────────────────────────────────────────────────────────────
@@ -890,12 +959,11 @@ class AlphaEngine:
                         )
                         pass
                     else:
-                        pos_check = compute_target_positions_stateless(res)
-                        exposure = pos_check.abs().mean().item()
-                        if exposure < 0.05:
+                        healthy, health_info, why = self._check_factor_health(res)
+                        if not healthy:
                             tqdm.write(
-                                f"[稀疏跳过 @ 第{step}步] 验证={final_val:.3f} "
-                                f"IC={ic_i:.4f} 暴露度={exposure:.1%} | 仓位过稀疏，不更新最优"
+                                f"[{why} @ 第{step}步] 验证={final_val:.3f} "
+                                f"IC={ic_i:.4f} {health_info} | 不更新最优"
                             )
                             pass
                         else:
@@ -906,11 +974,21 @@ class AlphaEngine:
                             self._best_update_step = step
                             self._stagnation_steps = 0
                             self._update_factor_pool(final_val, res)
+                            # 校准表的分档绑定具体公式，换了公式就必须跟着换。
+                            # 这里必须无条件赋值：新公式退化导致建表失败时要变成
+                            # None，否则上一条公式的分档会被挂到新因子上，数值完全
+                            # 对不上号。res 已算好，传进去可免掉一次全量 vm.execute。
+                            self.calibration = self._build_calibration(res)
                             self._save_strategy_live()
+                            cal_info = (
+                                f"概率表={self.calibration['n_bins']}档/"
+                                f"{self.calibration['n_samples']}样本 "
+                                if self.calibration else "概率表=建表失败 "
+                            )
                             tqdm.write(
                                 f"[!] 新最优 @ 第{step}步: 验证={final_val:.3f} "
                                 f"(原 {old_best:.3f}，+{final_val-old_best:.3f}) "
-                                f"IC={ic_i:.4f} 暴露度={exposure:.1%} | "
+                                f"IC={ic_i:.4f} {health_info} {cal_info}| "
                                 f"{fml}\n    {self._decode_formula(fml)}"
                             )
                 self._update_elite_pool(final_val, fml, step)
@@ -1149,6 +1227,12 @@ class AlphaEngine:
         # ── End of training ──────────────────────────────────────────
         # 仅当跑满最终步时才保存最终 strategy 和历史
         if end_step == ModelConfig.TRAIN_STEPS:
+            # 表通常已由最后一次「新最优」建好，打个标记即可，省掉一次全量
+            # vm.execute。只有从 checkpoint 恢复且全程没出现新最优时才需要现算。
+            if self.calibration:
+                self.calibration["is_final"] = True
+            else:
+                self.calibration = self._build_calibration(is_final=True)
             self._save_strategy_live()
             strategy_path = _strategy_file_for_symbol(self.target_symbol, self.timeframe)
 
@@ -1173,6 +1257,12 @@ class AlphaEngine:
             print(f"  自适应噪声   : 启用={ModelConfig.ADAPTIVE_NOISE}，范围=[{ModelConfig.NOISE_MIN}, {ModelConfig.NOISE_MAX}]")
             print(f"  部分层重置   : 启用={ModelConfig.PARTIAL_RESET}，层={ModelConfig.PARTIAL_RESET_LAYERS}")
             print(f"  重启次数     : {self._restart_count}")
+            if self.calibration:
+                print(f"  概率校准表   : {self.calibration['n_bins']} 档 / "
+                      f"{self.calibration['n_samples']} 个验证样本，"
+                      f"样本自然上涨率 {self.calibration['base_rate']:.1%}")
+            else:
+                print("  概率校准表   : 未生成（验证样本不足），实时页将退回仓位口径")
             print(f"  策略已保存   : {strategy_path}")
 
 
@@ -1202,6 +1292,82 @@ class AlphaEngine:
                 tqdm.write(f"[警告] 训练历史保存失败: {exc}")
             except Exception:
                 pass
+
+    def _build_calibration(
+        self,
+        factor: torch.Tensor | None = None,
+        *,
+        is_final: bool = False,
+    ) -> dict | None:
+        """用验证段样本生成「因子值 → 上涨概率」的等频校准表。
+
+        实时页要回答的是「涨的概率多大」，而 tanh(factor) 只是把因子压到 [-1, 1]
+        的仓位比例，数值范围碰巧也像概率但没有任何频率含义。唯一合法的换算方式是
+        回头数：把历史上因子值落在同一档的样本翻出来，看其中有多少比例后来真的涨了。
+
+        只用 walk-forward 的**验证段**，且排除末尾 H+1 根补零边界——训练段的因子值
+        分布已经被模型拟合过，拿它算出来的概率会系统性偏高。
+
+        Args:
+            factor:   已算好的因子张量 [N, T]。新最优判定点上这个张量就在手边，
+                      传进来可以免掉一次全量 vm.execute；省下的正是本函数最贵的一步，
+                      所以每出一次新最优就重建一张表并不会拖慢训练。为 None 时按
+                      best_formula 现算（训练收尾的兜底路径仍会走到）。
+            is_final: 是否为跑满训练后的最终版本。训练中途建的表随时会被更好的公式
+                      顶掉，用这个字段把两者区分开。
+
+        Returns:
+            build_calibration_table 的结果，另附 horizon / n_folds / built_at /
+            is_final；无数据或计算失败时返回 None。
+        """
+        if self.best_formula is None or self.data_manager is None:
+            return None
+        try:
+            from .forecast_eval import build_calibration_table, DEFAULT_N_BINS
+
+            t_ret = self.data_manager.target_ret
+            if factor is None:
+                with torch.no_grad():
+                    feat = self.data_manager.feat_tensor.to(ModelConfig.DEVICE)
+                    factor = self.vm.execute(self.best_formula, feat)
+            if factor is None:
+                return None
+            factor = factor.detach().cpu().float()
+            t_ret = t_ret.detach().cpu().float()
+
+            T = int(t_ret.shape[1])
+            H = int(getattr(ModelConfig, "TARGET_HORIZON", 1))
+            valid_end = max(0, T - H - 1)
+            folds = _build_walk_forward_folds(
+                T, self.n_folds, gap=getattr(ModelConfig, "WF_GAP", 20)
+            )
+
+            xs, ys = [], []
+            for f in folds:
+                lo, hi = f["val_start"], min(f["val_end"], valid_end)
+                if hi <= lo:
+                    continue
+                xs.append(factor[:, lo:hi].reshape(-1))
+                ys.append(t_ret[:, lo:hi].reshape(-1))
+            if not xs:
+                return None
+
+            table = build_calibration_table(
+                torch.cat(xs), torch.cat(ys), n_bins=DEFAULT_N_BINS
+            )
+            if not table.get("bins"):
+                return None
+            table["horizon"] = H
+            table["n_folds"] = len(xs)
+            table["built_at"] = int(time.time())
+            table["is_final"] = is_final
+            return table
+        except Exception as exc:  # noqa: BLE001
+            try:
+                tqdm.write(f"[警告] 概率校准表生成失败: {exc}")
+            except Exception:
+                pass
+            return None
 
     def _save_strategy_live(self) -> None:
         """每次 best_formula 更新时立即保存 strategy json。
@@ -1249,6 +1415,15 @@ class AlphaEngine:
                     strategy_data["timeframe"] = tf
                 if data_file and not strategy_data.get("mode"):
                     strategy_data["mode"] = "parquet_file"
+
+            # 校准表由训练末尾统一生成（见 _build_calibration）。这里只做透传，
+            # 因为本函数每步都会被调用，每次重算校准表会拖慢训练。
+            # 文件里的旧表只有在公式没变时才复用——分档是绑定公式的，换了因子就对不上。
+            cal = self.calibration
+            if not cal and existing.get("formula") == self.best_formula:
+                cal = existing.get("calibration")
+            if cal:
+                strategy_data["calibration"] = cal
 
             # 原子写入：先写 tmp，再 os.replace 覆盖
             tmp_path = save_path + ".tmp"

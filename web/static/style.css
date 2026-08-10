@@ -1949,6 +1949,18 @@ td:nth-child(2) { color: var(--accent); font-family: var(--mono); }
 .rt-dir.rt-short { color: var(--danger); }
 .rt-dir.rt-flat { color: var(--text-muted); }
 
+/* 概率下方的样本量说明：没有它，一个 70% 看不出是 400 次里的还是 3 次里的 */
+.rt-samples {
+  margin-top: 2px;
+  text-align: center;
+  font-family: var(--mono);
+  font-size: 0.7rem;
+  letter-spacing: 0.02em;
+  color: var(--text-muted);
+}
+.rt-samples.rt-weak,
+.rt-strength.rt-weak { color: #fbbf24; }
+
 .rt-meta {
   display: flex;
   justify-content: space-between;

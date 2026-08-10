@@ -257,7 +257,7 @@
       <section class="panel launch-panel">
         <span class="hud-corner tl"></span><span class="hud-corner tr"></span>
         <span class="hud-corner bl"></span><span class="hud-corner br"></span>
-        <h2>启动回测</h2>
+        <h2>启动预测体检</h2>
         <div class="launch-form launch-form-file">
           <div class="launch-row launch-row-main">
             <button type="button" class="btn btn-secondary btn-browse" id="btBrowseStrategyBtn">选择策略</button>
@@ -265,7 +265,7 @@
               <div class="data-file-empty">尚未选择策略文件</div>
             </div>
             <div class="launch-actions">
-              <button class="btn btn-primary" id="btStartBtn" disabled>开始回测</button>
+              <button class="btn btn-primary" id="btStartBtn" disabled>开始体检</button>
               <button class="btn btn-danger" id="btStopBtn" disabled>停止</button>
             </div>
           </div>
@@ -280,7 +280,7 @@
             </label>
             <span class="bt-cost-sum" id="btCostSumHint">合计单边成本 0.03%</span>
           </div>
-          <small class="field-hint">训练/回测均强制使用本地 Parquet，不连接 MT5。回测优先读策略内 <code>data_file</code>；没有则回退训练页同品种文件。单边手续费/滑点开平仓各扣一次。</small>
+          <small class="field-hint">体检只核对涨跌方向判断得准不准，<strong>不模拟下单</strong>，因此手续费与滑点不参与计算（仅在命令行 <code>--mode trade</code> 的交易回测里生效）。数据强制使用本地 Parquet：优先读策略内 <code>data_file</code>，没有则回退训练页同品种文件。</small>
         </div>
       </section>
 
@@ -289,11 +289,11 @@
         <span class="hud-corner tl"></span><span class="hud-corner tr"></span>
         <span class="hud-corner bl"></span><span class="hud-corner br"></span>
         <div class="panel-head">
-          <h2>回测绩效</h2>
-          <span class="hint" id="btPortfolioHint">尚未运行回测</span>
+          <h2>预测准确度</h2>
+          <span class="hint" id="btPortfolioHint">尚未运行体检</span>
         </div>
         <div class="metric-grid" id="btPortfolioGrid">
-          <div class="metric-empty">运行回测后显示收益、夏普、盈亏比等指标</div>
+          <div class="metric-empty">运行体检后显示命中率、IC、单调性等指标</div>
         </div>
       </section>
 
@@ -303,7 +303,7 @@
           <span class="hud-corner tl"></span><span class="hud-corner tr"></span>
           <span class="hud-corner bl"></span><span class="hud-corner br"></span>
           <div class="panel-head">
-            <h2>绩效明细</h2>
+            <h2>体检明细</h2>
             <span class="hint" id="btTableHint">—</span>
           </div>
           <div class="table-wrap">
@@ -311,16 +311,16 @@
               <thead>
                 <tr>
                   <th>品种</th>
-                  <th>收益</th>
-                  <th>Sharpe</th>
-                  <th>Sortino</th>
-                  <th>盈亏比</th>
-                  <th>交易数</th>
-                  <th>胜率</th>
+                  <th>样本</th>
+                  <th>平衡命中</th>
+                  <th>超额</th>
+                  <th>IC</th>
+                  <th>单调性</th>
+                  <th>p 值</th>
                 </tr>
               </thead>
               <tbody id="btTableBody">
-                <tr class="empty-row"><td colspan="7">暂无回测结果</td></tr>
+                <tr class="empty-row"><td colspan="7">暂无体检结果</td></tr>
               </tbody>
             </table>
           </div>
@@ -347,59 +347,67 @@
         <span class="hud-corner tl"></span><span class="hud-corner tr"></span>
         <span class="hud-corner bl"></span><span class="hud-corner br"></span>
         <div class="panel-head">
-          <h2>资金曲线</h2>
-          <span class="hint" id="btChartsHint">回测完成后展示资金曲线</span>
+          <h2>预测体检图</h2>
+          <span class="hint" id="btChartsHint">体检完成后展示分层、衰减与校准</span>
         </div>
 
         <div class="equity-live" id="btEquityLive" hidden>
           <div class="equity-stats" id="btEquityStats"></div>
           <div class="equity-chart-block">
-            <div class="equity-axis-label">累计对数收益</div>
+            <div class="equity-axis-label">分层测试 · 因子值从低到高，各档未来平均收益</div>
             <div class="equity-chart-wrap">
-              <canvas id="btEquityChart"></canvas>
+              <canvas id="btDecileChart"></canvas>
             </div>
           </div>
           <div class="equity-chart-block roll">
-            <div class="equity-axis-label" id="btRollingLabel">滚动夏普 · Rolling Sharpe</div>
+            <div class="equity-axis-label">IC 衰减 · 预测跨度越长预测力还剩多少</div>
             <div class="equity-chart-wrap roll">
-              <canvas id="btRollingChart"></canvas>
+              <canvas id="btIcDecayChart"></canvas>
+            </div>
+          </div>
+          <div class="equity-chart-block roll">
+            <div class="equity-axis-label">概率校准 · 各档历史上涨频率（虚线为样本平均）</div>
+            <div class="equity-chart-wrap roll">
+              <canvas id="btCalibrationChart"></canvas>
             </div>
           </div>
         </div>
 
-        <div class="metric-empty" id="btEquityEmpty">回测完成后展示资金曲线</div>
+        <div class="metric-empty" id="btEquityEmpty">体检完成后展示分层、衰减与校准三张图</div>
 
         <details class="chart-metrics-help bt-howto" open>
-          <summary>回测是怎么算的？（一看就懂）</summary>
+          <summary>这份体检报告在说什么？（一看就懂）</summary>
           <ol class="bt-howto-list">
             <li>
-              <strong>先拿历史行情“假装交易”</strong>
-              <p>回测不会真的下单。它把过去很多天的价格拿出来，按策略规则一步步走一遍，看看如果当时真做了，钱会变多还是变少。</p>
+              <strong>它不模拟下单，只考“猜涨跌”</strong>
+              <p>每一根 K 线，因子会给一个分数；分数高的时候，未来几根 K 线是不是真的更容易涨？这份报告就是在核对这件事，不计算赚了多少钱。</p>
+              <p>所有数字都只在“验证段”上统计——也就是模型训练时没看过的那部分历史，避免自己给自己打分。</p>
             </li>
             <li>
-              <strong>因子先打一个“信号分”</strong>
-              <p>策略公式会给每一根 K 线打分：正分偏向看涨，负分偏向看跌，靠近 0 就先别乱动。</p>
-              <p>分数的绝对值越大，信号就越明确。比如 +3 比 +0.2 更坚决地看涨，-3 比 -0.2 更坚决地看跌。</p>
+              <strong>平衡命中率：50% 才是及格线</strong>
+              <p>把“真涨的样本里猜对多少”和“真跌的样本里猜对多少”各算一半。这样处理之后，无论涨跌样本谁多谁少，瞎猜或者永远猜同一个方向都只能得 50%。</p>
+              <p>所以 52% 就是真的比瞎猜强 2 个百分点；低于 50% 说明方向反了。</p>
             </li>
             <li>
-              <strong>信号分越大，仓位就越大</strong>
-              <p>仓位不是只有“全仓 / 空仓”两档，而是用 <code>tanh(信号分)</code> 压到大约 -1 到 +1 之间。</p>
+              <strong>IC：因子分数和未来涨跌的相关性</strong>
+              <p>IC = 0 表示毫无关系，越大关系越强。量化里单因子能稳定做到 0.03～0.05 就已经可用，0.1 以上很少见——看到特别高的数值，先怀疑是不是数据有问题。</p>
+            </li>
+            <li>
+              <strong>单调性：最该看的一项</strong>
+              <p>把因子分数从低到高分成十档，看每一档后来的平均收益是不是跟着一档一档变高。</p>
+              <p>接近 1 = 整条曲线一路向上，说明“分数越高越容易涨”这句话在整个取值范围都成立；接近 0 = 相关性只是被少数极端样本撑起来的，不可靠。</p>
+              <p>显示“—”是另一回事：含比较运算的公式输出是阶梯状的，分数只有寥寥几种取值，切不出十档，这项就测不出来，不代表不单调。此时以分层柱状图和概率校准表为准。</p>
+            </li>
+            <li>
+              <strong>p 值：这点优势会不会只是运气</strong>
+              <p>小于 0.05 才算站得住脚。注意它已经按预测跨度折算过——预测未来 5 根 K 线时，相邻样本看的是重叠的行情，不能当成 5 倍的独立证据。</p>
+            </li>
+            <li>
+              <strong>三张图分别看什么</strong>
               <ul>
-                <li>正分越大 → 做多越多（最多接近满仓 +1）</li>
-                <li>负分越小 → 做空越多（最多接近满仓 -1）</li>
-                <li>分数很弱 → 仓位接近 0（几乎不持仓）</li>
-              </ul>
-              <p>可以把它想成：信心越大，下注越多；但再大也不会超过“一整份仓位”。</p>
-            </li>
-            <li>
-              <strong>赚亏怎么算</strong>
-              <p>这一步大概赚多少 ≈ 仓位 × 价格涨跌。仓位大，涨了赚得多，跌了也亏得多。换仓时还会扣掉你设的手续费和滑点。</p>
-            </li>
-            <li>
-              <strong>上面那些图在说什么</strong>
-              <ul>
-                <li>资金曲线：把每一步赚亏累加起来，看账户是往上爬还是往下掉。</li>
-                <li>滚动夏普：看最近一段时间“赚得稳不稳”，越高通常越好。</li>
+                <li>分层柱状图：十档收益是不是阶梯向上，一眼看出单调性。</li>
+                <li>IC 衰减：预测力在多长的跨度上最强，过了多久就没用了。</li>
+                <li>概率校准：某个分数档位历史上究竟有多大比例真的涨了——实时页显示的上涨概率就来自这张表。</li>
               </ul>
             </li>
           </ol>
@@ -463,16 +471,16 @@
             <li>
               <strong>这张卡怎么看？（一眼看懂）</strong>
               <ul>
-                <li>先看中间下面那行方向：<strong>预期上涨</strong>（偏多）或<strong>预期下跌</strong>（偏空）。颜色也会跟着变——绿偏多、红偏空。</li>
-                <li>再看大字把握：策略对这个方向有多坚决——一点把握 → 把握不大 → 一半把握 → 比较有把握 → 很有把握。半环亮得越满，把握越大。</li>
-                <li>若显示「没把握 / 先观望」，表示信号太弱，先别当买卖依据。</li>
-                <li>「因子」是内部算出来的分数，负的偏空、正的偏多，一般不用盯着它；看方向 + 把握就够了。</li>
-                <li>这不是「猜对的概率」，只是策略此刻有多坚决。</li>
+                <li>先看大字：<strong>上涨 63%</strong> 表示历史上因子值落在同一档的样本里，有 63% 后来是涨的。50% 等于没信息，越偏离 50% 越有判断力。</li>
+                <li>再看下面那行小字：<strong>未来 5 根 · 历史样本 412 次</strong>。「未来 5 根」是这个概率对应的预测跨度，「412 次」是这一档历史上出现过多少次——次数越多概率越可信。样本不足 30 次会标黄并注明「偏少」，那种 70% 可能只是 3 次里中了 2 次。</li>
+                <li>方向行（预期上涨 / 预期下跌）只是概率的另一种说法：概率高于 50% 显示上涨，低于则下跌，偏离太小则先观望。半环填充的是偏离 50% 的幅度。</li>
+                <li>「因子」是内部算出来的原始分数，本身没有单位，看方向 + 概率就够了。</li>
+                <li>若卡片显示「无概率校准表」，说明这个策略是旧版本训练的，只能给信号强弱、给不出概率，需要重新训练才会有。</li>
               </ul>
             </li>
             <li>
               <strong>只在「当前周期」那根 K 线收盘后才重新判断</strong>
-              <p>例如选的是 1 小时周期，就等这一小时走完、K 线正式收盘，才会用最新已收盘的数据重算方向和把握；盘中正在走的那根（未收盘）不会拿来改信号。</p>
+              <p>例如选的是 1 小时周期，就等这一小时走完、K 线正式收盘，才会用最新已收盘的数据重算方向和概率；盘中正在走的那根（未收盘）不会拿来改信号。</p>
             </li>
             <li>
               <strong>为什么这样设计</strong>

@@ -23,7 +23,6 @@ let currentPage = "train";
 let btActive = false;
 let btBuster = "";      // 图表缓存刷新键（用 job 时间戳）
 let btPortfolioSig = ""; // 绩效卡签名：变化时才重建 + 播放数字动画，避免每次轮询重播
-let lastEquityData = null; // 最近一次资金曲线数据，供绩效卡 sparkline 复用
 let lastTrainingActive = false;
 let btLastAlertKey = "";
 let lastErrorPopupText = "";
@@ -1319,39 +1318,24 @@ async function refreshBacktestReport() {
   let data;
   const sym = selectedStrategySymbol || selectedSymbol;
   const url = sym
-    ? `/api/backtest/report?symbol=${encodeURIComponent(sym)}`
-    : "/api/backtest/report";
+    ? `/api/backtest/forecast?symbol=${encodeURIComponent(sym)}`
+    : "/api/backtest/forecast";
   try {
     data = await fetchJSON(url, { silent: true });
   } catch (_) {
     return;
   }
   if (!data.available || !data.report) {
-    if ($("btPortfolioHint")) $("btPortfolioHint").textContent = "尚未运行回测";
-    lastEquityData = null;
+    if ($("btPortfolioHint")) $("btPortfolioHint").textContent = "尚未运行体检";
     btPortfolioSig = "";
-    renderEquity(null);
+    renderForecastSummary(null);
+    renderForecastTable({});
+    renderForecastCharts(null);
     return;
   }
-  // 先取资金曲线（写入 lastEquityData），再渲染绩效卡，让 sparkline 用上真实数据
-  await refreshEquityCurve();
-  renderPortfolio(data.report);
-  renderBacktestTable(data.report.symbols || {});
-}
-
-async function refreshEquityCurve() {
-  const sym = selectedStrategySymbol || selectedSymbol;
-  const url = sym
-    ? `/api/backtest/equity?symbol=${encodeURIComponent(sym)}`
-    : "/api/backtest/equity";
-  try {
-    const data = await fetchJSON(url, { silent: true });
-    lastEquityData = data?.available ? data.data : null;
-    renderEquity(data);
-  } catch (_) {
-    lastEquityData = null;
-    renderEquity(null);
-  }
+  renderForecastSummary(data.report);
+  renderForecastTable(data.report.symbols || {});
+  renderForecastCharts(data.report);
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1364,6 +1348,9 @@ const METRIC_FMT = {
   int: (v) => Math.round(v).toLocaleString(),
   winrate: (v) => (v * 100).toFixed(1) + "%",
   strength: (v) => Math.round(v * 100) + "%",
+  pctPlain: (v) => (v * 100).toFixed(2) + "%",
+  ic: (v) => (v >= 0 ? "+" : "") + v.toFixed(4),
+  pval: (v) => (v < 0.0001 ? "<0.0001" : v.toFixed(4)),
 };
 
 function prefersReducedMotion() {
@@ -1430,56 +1417,62 @@ function sparklineSVG(values, { color = "#5eead4", fillRGB = null, w = 74, h = 2
   return `<svg class="spark-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">${area}<path d="${line}" fill="none" stroke="${color}" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"/>${dot}</svg>`;
 }
 
-// 取当前主资金曲线序列（组合优先，否则第一个品种）
-function mainEquitySeries() {
-  const d = lastEquityData;
-  if (!d) return null;
-  if (d.portfolio) return d.portfolio;
-  const syms = d.symbols || {};
-  const names = Object.keys(syms);
-  return names.length ? syms[names[0]] : null;
+// null/undefined 转 NaN，好让 Number.isFinite 把「测不出来」和「值为 0」区分开
+function numOrNaN(v) {
+  return v == null ? NaN : Number(v);
 }
 
-function renderPortfolio(report) {
+// 取体检报告里的主品种（聚焦品种优先，否则第一个）
+function mainForecastSymbol(report) {
+  if (!report) return [null, null];
+  const syms = report.symbols || {};
+  const focus = report.focus_symbol && syms[report.focus_symbol]
+    ? report.focus_symbol
+    : Object.keys(syms)[0];
+  return focus ? [focus, syms[focus]] : [null, null];
+}
+
+function renderForecastSummary(report) {
   const grid = $("btPortfolioGrid");
   if (!grid) return;
-  const p = report.portfolio || {};
-  const focus = report.focus_symbol || Object.keys(report.symbols || {})[0] || "";
-  const symData = focus ? (report.symbols || {})[focus] : null;
+  const [focus, d] = mainForecastSymbol(report);
+  const hit = d?.hit || {};
 
-  if (!Object.keys(p).length) {
-    grid.innerHTML = '<div class="metric-empty">回测结果无绩效数据</div>';
+  if (!d || !hit.baseline) {
+    grid.innerHTML = '<div class="metric-empty">体检结果无有效样本（数据太短或因子为常数）</div>';
     btPortfolioSig = "";
+    if ($("btPortfolioHint")) $("btPortfolioHint").textContent = "尚未运行体检";
     return;
   }
 
-  const plNum = Number(symData?.profit_loss_ratio ?? p.profit_loss_ratio);
-  const nTrades = symData?.n_trades ?? p.n_trades;
-  const winRate = symData?.win_rate;
+  // 分层各档平均收益做 sparkline：一眼看出是不是阶梯向上
+  const decileVals = (d.deciles?.bins || []).map((b) => b.mean_ret);
+  // 档数不足 3 时后端给 null（测不出来，不是 0）；Number(null) 会变成 0，得先挡掉
+  const mono = numOrNaN(d.deciles?.monotonicity);
+  const monoColor = mono < 0 ? "#f87171" : "#4ade80";
+  const monoRGB = mono < 0 ? "248, 113, 113" : "74, 222, 128";
+  const decileSpark = decileVals.length
+    ? sparklineSVG(decileVals, { color: monoColor, fillRGB: monoRGB })
+    : "";
+  const decaySpark = (d.ic_decay || []).length
+    ? sparklineSVG(d.ic_decay.map((x) => x.ic), { color: "#5eead4", fillRGB: "94, 234, 212" })
+    : "";
 
-  // sparkline 数据源：主资金曲线 + 滚动夏普
-  const eq = mainEquitySeries();
-  const posColor = p.total_return >= 0 ? "#4ade80" : "#f87171";
-  const posRGB = p.total_return >= 0 ? "74, 222, 128" : "248, 113, 113";
-  const equitySpark = eq ? sparklineSVG(eq.equity, { color: posColor, fillRGB: posRGB }) : "";
-  const rollSpark = eq ? sparklineSVG(eq.rolling_sharpe, { color: "#5eead4", fillRGB: "94, 234, 212" }) : "";
-
+  const edge = Number(hit.edge);
+  const sig15 = Number(hit.p_value) < 0.05;
   const cards = [
-    { label: "总收益", raw: p.total_return, fmt: "pct", cls: p.total_return >= 0 ? "pos" : "neg", spark: equitySpark },
-    { label: "Sharpe", raw: p.sharpe, fmt: "signed", cls: "accent", spark: rollSpark },
-    { label: "Sortino", raw: p.sortino, fmt: "signed", cls: "accent", spark: rollSpark },
-    { label: "盈亏比", raw: Number.isFinite(plNum) ? plNum : null, fmt: "ratio", cls: Number.isFinite(plNum) ? "accent" : "" },
-    { label: "交易数", raw: Number.isFinite(Number(nTrades)) ? Number(nTrades) : null, fmt: "int", cls: "" },
-    { label: "胜率", raw: winRate != null ? Number(winRate) : null, fmt: "winrate", cls: "" },
+    { label: "平衡命中率", raw: Number(hit.balanced), fmt: "pctPlain", cls: edge >= 0 ? "pos" : "neg" },
+    { label: "超出瞎猜", raw: edge, fmt: "pct", cls: edge >= 0 ? "pos" : "neg" },
+    { label: "IC", raw: Number(d.ic), fmt: "ic", cls: "accent", spark: decaySpark },
+    { label: "分层单调性", raw: mono, fmt: "ratio", cls: "accent", spark: decileSpark },
+    { label: "验证样本", raw: Number(hit.n_samples), fmt: "int", cls: "" },
+    { label: "p 值", raw: Number(hit.p_value), fmt: "pval", cls: sig15 ? "pos" : "neg" },
   ];
 
-  // 签名守卫：数值/焦点/资金曲线未变则不重建，避免每次轮询重播动画
-  const sig = [focus, btEquitySig, ...cards.map((c) => c.raw)].join("|");
-  if (sig === btPortfolioSig) {
-    if ($("btPortfolioHint")) $("btPortfolioHint").textContent = focus ? `${focus} 回测绩效` : "回测绩效";
-    return;
-  }
-  btPortfolioSig = sig;
+  // 签名守卫：数值/焦点未变则不重建，避免每次轮询重播动画
+  const sigKey = [focus, ...cards.map((c) => c.raw)].join("|");
+  if (sigKey === btPortfolioSig) return;
+  btPortfolioSig = sigKey;
 
   grid.innerHTML = cards
     .map((c) => {
@@ -1500,63 +1493,54 @@ function renderPortfolio(report) {
   runCountUp(grid);
 
   if ($("btPortfolioHint")) {
-    $("btPortfolioHint").textContent = focus ? `${focus} 回测绩效` : "回测绩效";
+    const H = report.horizon || d.horizon;
+    $("btPortfolioHint").textContent = focus
+      ? `${focus} · 预测未来 ${H} 根 bar · 仅验证段`
+      : "预测准确度";
   }
 }
 
-function renderBacktestTable(symbols) {
+function renderForecastTable(symbols) {
   const tbody = $("btTableBody");
   if (!tbody) return;
-  const rows = Object.entries(symbols);
+  const rows = Object.entries(symbols || {});
   if (!rows.length) {
-    tbody.innerHTML = '<tr class="empty-row"><td colspan="7">暂无回测结果</td></tr>';
+    tbody.innerHTML = '<tr class="empty-row"><td colspan="7">暂无体检结果</td></tr>';
     if ($("btTableHint")) $("btTableHint").textContent = "—";
     return;
   }
   if ($("btTableHint")) $("btTableHint").textContent = rows.length === 1 ? rows[0][0] : `${rows.length} 个品种`;
   tbody.innerHTML = rows
     .map(([sym, d]) => {
-      const retCls = (d.total_return || 0) >= 0 ? "pos" : "neg";
-      const shCls = (d.sharpe || 0) >= 0 ? "pos" : "neg";
+      const hit = d.hit || {};
+      if (!hit.baseline) {
+        return `<tr><td class="sym-cell">${sym}</td><td colspan="6">样本不足，无法评估</td></tr>`;
+      }
+      const edge = Number(hit.edge);
+      const ic = Number(d.ic);
+      const mono = numOrNaN(d.deciles?.monotonicity);
+      const p = Number(hit.p_value);
       return `
       <tr>
         <td class="sym-cell">${sym}</td>
-        <td class="${retCls}">${fmtPct(d.total_return)}</td>
-        <td class="${shCls}">${fmtSigned(d.sharpe)}</td>
-        <td>${fmtSigned(d.sortino)}</td>
-        <td>${Number.isFinite(Number(d.profit_loss_ratio)) ? Number(d.profit_loss_ratio).toFixed(3) : "—"}</td>
-        <td>${d.n_trades ?? "—"}</td>
-        <td>${d.win_rate != null ? (d.win_rate * 100).toFixed(1) + "%" : "—"}</td>
+        <td>${Number(hit.n_samples).toLocaleString()}</td>
+        <td class="${edge >= 0 ? "pos" : "neg"}">${(Number(hit.balanced) * 100).toFixed(2)}%</td>
+        <td class="${edge >= 0 ? "pos" : "neg"}">${fmtPct(edge)}</td>
+        <td class="${ic >= 0 ? "pos" : "neg"}">${ic.toFixed(4)}</td>
+        <td>${Number.isFinite(mono) ? mono.toFixed(3) : "—"}</td>
+        <td class="${p < 0.05 ? "pos" : "neg"}">${p < 0.0001 ? "<0.0001" : p.toFixed(4)}</td>
       </tr>`;
     })
     .join("");
 }
 
 // ═══════════════════════════════════════════════════════════════════
-// 交互式资金曲线（HTML / Chart.js）
+// 预测体检图（分层柱状图 / IC 衰减 / 概率校准，HTML + Chart.js）
 // ═══════════════════════════════════════════════════════════════════
-let equityChart = null;
-let rollingChart = null;
+let decileChart = null;
+let icDecayChart = null;
+let calibrationChart = null;
 let btEquitySig = "";
-
-const EQUITY_COLORS = [
-  { hex: "#5eead4", rgb: "94, 234, 212" },
-  { hex: "#38bdf8", rgb: "56, 189, 248" },
-  { hex: "#818cf8", rgb: "129, 140, 248" },
-  { hex: "#fbbf24", rgb: "251, 191, 36" },
-  { hex: "#f472b6", rgb: "244, 114, 182" },
-  { hex: "#a3e635", rgb: "163, 230, 53" },
-];
-
-function verticalGradient(chart, rgb, topAlpha, bottomAlpha) {
-  const { ctx, chartArea } = chart;
-  if (!chartArea) return `rgba(${rgb}, ${topAlpha})`;
-  const g = ctx.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
-  g.addColorStop(0, `rgba(${rgb}, ${topAlpha})`);
-  g.addColorStop(0.62, `rgba(${rgb}, ${(topAlpha + bottomAlpha) / 4})`);
-  g.addColorStop(1, `rgba(${rgb}, ${bottomAlpha})`);
-  return g;
-}
 
 const EQUITY_TOOLTIP = {
   backgroundColor: "rgba(8, 12, 20, 0.94)",
@@ -1571,46 +1555,8 @@ const EQUITY_TOOLTIP = {
   usePointStyle: true,
 };
 
-const EQUITY_OPTIONS = {
-  responsive: true,
-  maintainAspectRatio: false,
-  interaction: { mode: "index", intersect: false },
-  animation: { duration: 500, easing: "easeOutQuart" },
-  plugins: {
-    legend: {
-      display: true,
-      labels: {
-        color: "#a9bccf",
-        usePointStyle: true,
-        pointStyle: "circle",
-        boxWidth: 8,
-        boxHeight: 8,
-        padding: 14,
-        font: { family: "'DM Sans'", size: 12, weight: "600" },
-      },
-    },
-    tooltip: {
-      ...EQUITY_TOOLTIP,
-      callbacks: {
-        label: (c) => ` ${c.dataset.label}: ${Number(c.parsed.y).toFixed(4)}`,
-      },
-    },
-  },
-  scales: {
-    x: {
-      ticks: { color: "#6b7d92", maxTicksLimit: 8, maxRotation: 0, font: { family: "'JetBrains Mono'", size: 10 } },
-      grid: { color: "rgba(120,190,235,0.05)" },
-      border: { color: "rgba(120,190,235,0.12)" },
-    },
-    y: {
-      ticks: { color: "#6b7d92", font: { family: "'JetBrains Mono'", size: 10 } },
-      grid: { color: "rgba(120,190,235,0.05)" },
-      border: { color: "rgba(120,190,235,0.12)" },
-    },
-  },
-};
-
-const ROLLING_OPTIONS = {
+// 三张体检图共用的底座，各自再覆盖 plugins（图例与 tooltip 文案）
+const FORECAST_CHART_OPTIONS = {
   responsive: true,
   maintainAspectRatio: false,
   interaction: { mode: "index", intersect: false },
@@ -1618,17 +1564,7 @@ const ROLLING_OPTIONS = {
   spanGaps: false,
   plugins: {
     legend: { display: false },
-    tooltip: {
-      ...EQUITY_TOOLTIP,
-      borderColor: "rgba(251, 191, 36, 0.4)",
-      callbacks: {
-        label: (c) => {
-          const v = c.parsed.y;
-          if (v == null || Number.isNaN(v)) return " 滚动夏普: —";
-          return ` 滚动夏普: ${Number(v).toFixed(3)}`;
-        },
-      },
-    },
+    tooltip: EQUITY_TOOLTIP,
   },
   scales: {
     x: {
@@ -1645,36 +1581,21 @@ const ROLLING_OPTIONS = {
 };
 
 function destroyEquityCharts() {
-  if (equityChart) { equityChart.destroy(); equityChart = null; }
-  if (rollingChart) { rollingChart.destroy(); rollingChart = null; }
+  if (decileChart) { decileChart.destroy(); decileChart = null; }
+  if (icDecayChart) { icDecayChart.destroy(); icDecayChart = null; }
+  if (calibrationChart) { calibrationChart.destroy(); calibrationChart = null; }
 }
 
-function renderEquityStats(name, series) {
+function renderForecastStats(name, d) {
   const el = $("btEquityStats");
   if (!el) return;
-  const pl = series.profit_loss_ratio;
-  const plText = Number.isFinite(Number(pl)) ? Number(pl).toFixed(3) : "—";
-  const roll = series.rolling_sharpe || [];
-  let lastRoll = null;
-  for (let i = roll.length - 1; i >= 0; i--) {
-    const v = Number(roll[i]);
-    if (Number.isFinite(v)) {
-      lastRoll = v;
-      break;
-    }
-  }
-  const plNum = Number(pl);
+  const hit = d.hit || {};
   const cards = [
-    { label: "总收益", raw: series.total_return, fmt: "pct", cls: series.total_return >= 0 ? "pos" : "neg" },
-    { label: "夏普", raw: series.sharpe, fmt: "signed", cls: "accent" },
-    { label: "索提诺", raw: series.sortino, fmt: "signed", cls: "accent" },
-    { label: "盈亏比", raw: Number.isFinite(plNum) ? plNum : null, fmt: "ratio", cls: "accent" },
-    {
-      label: "最新滚动夏普",
-      raw: lastRoll,
-      fmt: "signed",
-      cls: lastRoll == null ? "" : lastRoll >= 0 ? "accent" : "neg",
-    },
+    { label: "涨样本命中", raw: Number(hit.hit_on_up), fmt: "pctPlain", cls: hit.hit_on_up >= 0.5 ? "pos" : "neg" },
+    { label: "跌样本命中", raw: Number(hit.hit_on_down), fmt: "pctPlain", cls: hit.hit_on_down >= 0.5 ? "pos" : "neg" },
+    { label: "实际上涨占比", raw: Number(hit.up_rate), fmt: "pctPlain", cls: "" },
+    { label: "IC 稳定性", raw: Number(d.ic_stability), fmt: "signed", cls: "accent" },
+    { label: "十档首尾差", raw: Number(d.deciles?.top_minus_bottom), fmt: "ic", cls: "accent" },
   ];
   el.innerHTML =
     `<span class="equity-stat-name">${name}</span>` +
@@ -1693,97 +1614,165 @@ function renderEquityStats(name, series) {
   runCountUp(el);
 }
 
-function buildEquityChart(labels, symbols, portfolio) {
-  const canvas = $("btEquityChart");
+// 分层柱状图：十档未来平均收益，涨绿跌红，阶梯向上说明因子可靠
+function buildDecileChart(bins) {
+  const canvas = $("btDecileChart");
   if (!canvas) return;
-  const symNames = Object.keys(symbols);
-  const multi = symNames.length > 1;
-  const datasets = symNames.map((s, i) => {
-    const col = EQUITY_COLORS[i % EQUITY_COLORS.length];
-    return {
-      label: s,
-      data: symbols[s].equity,
-      borderColor: col.hex,
-      borderWidth: multi ? 1.5 : 2.2,
-      tension: 0.25,
-      pointRadius: 0,
-      pointHoverRadius: 4,
-      pointHoverBackgroundColor: col.hex,
-      pointHoverBorderColor: "#05070d",
-      fill: !multi,
-      backgroundColor: (ctx) => verticalGradient(ctx.chart, col.rgb, 0.3, 0),
-    };
-  });
-  if (portfolio) {
-    datasets.push({
-      label: "等权组合",
-      data: portfolio.equity,
-      borderColor: "#e8edf4",
-      borderWidth: 2.4,
-      tension: 0.25,
-      pointRadius: 0,
-      pointHoverRadius: 4,
-      pointHoverBackgroundColor: "#e8edf4",
-      pointHoverBorderColor: "#05070d",
-      fill: true,
-      backgroundColor: (ctx) => verticalGradient(ctx.chart, "232, 237, 244", 0.16, 0),
-    });
-  }
-  if (equityChart) equityChart.destroy();
-  equityChart = new Chart(canvas.getContext("2d"), {
-    type: "line",
-    data: { labels, datasets },
-    options: EQUITY_OPTIONS,
+  if (decileChart) decileChart.destroy();
+  const vals = bins.map((b) => b.mean_ret);
+  decileChart = new Chart(canvas.getContext("2d"), {
+    type: "bar",
+    data: {
+      labels: bins.map((b) => `第${b.bin}档`),
+      datasets: [
+        {
+          label: "未来平均收益",
+          data: vals,
+          backgroundColor: vals.map((v) =>
+            v >= 0 ? "rgba(74, 222, 128, 0.55)" : "rgba(248, 113, 113, 0.55)"
+          ),
+          borderColor: vals.map((v) => (v >= 0 ? "#4ade80" : "#f87171")),
+          borderWidth: 1,
+          borderRadius: 3,
+        },
+      ],
+    },
+    options: {
+      ...FORECAST_CHART_OPTIONS,
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          ...EQUITY_TOOLTIP,
+          callbacks: {
+            label: (c) => {
+              const b = bins[c.dataIndex] || {};
+              return [
+                ` 平均收益: ${Number(c.parsed.y).toFixed(5)}`,
+                ` 上涨占比: ${(Number(b.up_rate) * 100).toFixed(1)}%`,
+                ` 样本数: ${b.n}`,
+              ];
+            },
+          },
+        },
+      },
+    },
   });
 }
 
-function buildRollingChart(labels, series, windowBars) {
-  const canvas = $("btRollingChart");
+// IC 衰减：不同预测跨度下的 IC，峰值所在的 horizon 就是这个因子最擅长的尺度
+function buildIcDecayChart(decay) {
+  const canvas = $("btIcDecayChart");
   if (!canvas) return;
-  if (rollingChart) rollingChart.destroy();
-  const data = series.rolling_sharpe || [];
-  const labelEl = $("btRollingLabel");
-  if (labelEl) {
-    labelEl.textContent = windowBars
-      ? `滚动夏普 · ${windowBars} bars`
-      : "滚动夏普 · Rolling Sharpe";
-  }
-  rollingChart = new Chart(canvas.getContext("2d"), {
+  if (icDecayChart) icDecayChart.destroy();
+  icDecayChart = new Chart(canvas.getContext("2d"), {
     type: "line",
     data: {
-      labels,
+      labels: decay.map((d) => `H=${d.horizon}`),
       datasets: [
         {
-          label: "滚动夏普",
-          data,
-          borderColor: "#fbbf24",
-          borderWidth: 1.5,
-          tension: 0.2,
-          pointRadius: 0,
-          pointHoverRadius: 4,
-          pointHoverBackgroundColor: "#fbbf24",
-          pointHoverBorderColor: "#05070d",
-          spanGaps: false,
+          label: "IC",
+          data: decay.map((d) => d.ic),
+          borderColor: "#5eead4",
+          borderWidth: 2,
+          tension: 0.25,
+          pointRadius: 3,
+          pointHoverRadius: 5,
+          pointBackgroundColor: "#5eead4",
           fill: {
             target: "origin",
-            above: "rgba(251, 191, 36, 0.16)",
+            above: "rgba(94, 234, 212, 0.16)",
             below: "rgba(248, 113, 113, 0.16)",
           },
         },
       ],
     },
-    options: ROLLING_OPTIONS,
+    options: {
+      ...FORECAST_CHART_OPTIONS,
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          ...EQUITY_TOOLTIP,
+          callbacks: {
+            label: (c) => ` IC: ${Number(c.parsed.y).toFixed(4)}（样本 ${decay[c.dataIndex]?.n ?? "—"}）`,
+          },
+        },
+      },
+    },
   });
 }
 
-function renderEquity(resp) {
+// 概率校准：各档历史上涨频率 vs 样本平均，实时页的上涨概率就查这张表
+function buildCalibrationChart(cal) {
+  const canvas = $("btCalibrationChart");
+  if (!canvas) return;
+  if (calibrationChart) calibrationChart.destroy();
+  const bins = cal.bins || [];
+  const base = Number(cal.base_rate) || 0;
+  calibrationChart = new Chart(canvas.getContext("2d"), {
+    type: "line",
+    data: {
+      labels: bins.map((_, i) => `第${i + 1}档`),
+      datasets: [
+        {
+          label: "该档历史上涨概率",
+          data: bins.map((b) => b.prob_up),
+          borderColor: "#38bdf8",
+          borderWidth: 2,
+          tension: 0.2,
+          pointRadius: 3,
+          pointHoverRadius: 5,
+          pointBackgroundColor: "#38bdf8",
+          fill: false,
+        },
+        {
+          label: "样本平均上涨率",
+          data: bins.map(() => base),
+          borderColor: "rgba(232, 237, 244, 0.45)",
+          borderWidth: 1.2,
+          borderDash: [5, 4],
+          pointRadius: 0,
+          fill: false,
+        },
+      ],
+    },
+    options: {
+      ...FORECAST_CHART_OPTIONS,
+      plugins: {
+        legend: {
+          display: true,
+          labels: {
+            color: "#a9bccf",
+            usePointStyle: true,
+            pointStyle: "circle",
+            boxWidth: 8,
+            boxHeight: 8,
+            padding: 12,
+            font: { family: "'DM Sans'", size: 11, weight: "600" },
+          },
+        },
+        tooltip: {
+          ...EQUITY_TOOLTIP,
+          borderColor: "rgba(56, 189, 248, 0.4)",
+          callbacks: {
+            label: (c) => {
+              if (c.datasetIndex === 1) return ` 样本平均: ${(base * 100).toFixed(1)}%`;
+              const b = bins[c.dataIndex] || {};
+              return ` 上涨概率: ${(Number(c.parsed.y) * 100).toFixed(1)}%（样本 ${b.n}）`;
+            },
+          },
+        },
+      },
+    },
+  });
+}
+
+function renderForecastCharts(report) {
   const live = $("btEquityLive");
   const empty = $("btEquityEmpty");
-  const data = resp?.data;
-  const symbols = data?.symbols || {};
-  const symNames = Object.keys(symbols);
+  const [focus, d] = mainForecastSymbol(report);
+  const bins = d?.deciles?.bins || [];
 
-  if (!resp?.available || !symNames.length) {
+  if (!d || !bins.length) {
     if (live) live.hidden = true;
     if (empty) empty.hidden = false;
     destroyEquityCharts();
@@ -1791,31 +1780,20 @@ function renderEquity(resp) {
     return;
   }
 
-  const focus = resp.focus_symbol;
-  const sig = [focus, data.total_bars, data.n_points, data.rolling_window, symNames.join(",")].join("|") + "|" + btBuster;
-  if (sig === btEquitySig && equityChart) return; // 无变化，避免重建闪烁
+  const sig = [focus, d.n_samples, d.ic, d.deciles?.monotonicity].join("|") + "|" + btBuster;
+  if (sig === btEquitySig && decileChart) return; // 无变化，避免重建闪烁
   btEquitySig = sig;
 
   if (live) live.hidden = false;
   if (empty) empty.hidden = true;
 
-  const portfolio = data.portfolio || null;
-  let mainName, mainSeries;
-  if (portfolio) {
-    mainName = "等权组合";
-    mainSeries = portfolio;
-  } else {
-    const key = focus && symbols[focus] ? focus : symNames[0];
-    mainName = key;
-    mainSeries = symbols[key];
-  }
-
-  renderEquityStats(mainName, mainSeries);
-  buildEquityChart(data.labels, symbols, portfolio);
-  buildRollingChart(data.labels, mainSeries, data.rolling_window);
+  renderForecastStats(focus, d);
+  buildDecileChart(bins);
+  buildIcDecayChart(d.ic_decay || []);
+  buildCalibrationChart(d.calibration || {});
 
   if ($("btChartsHint")) {
-    $("btChartsHint").textContent = `${mainName} · 交互式资金曲线 · 悬停查看数值`;
+    $("btChartsHint").textContent = `${focus} · 仅验证段 ${d.n_samples} 个样本 · 悬停查看数值`;
   }
 }
 
@@ -1835,6 +1813,7 @@ async function startBacktest() {
         strategy_file: selectedStrategyFile,
         commission_pct: costs.commission_pct,
         slippage_pct: costs.slippage_pct,
+        mode: "forecast",
       }),
     });
     if (res.strategy_file) renderStrategyFileCard(res.strategy_file);
@@ -1891,19 +1870,38 @@ const RT_STATE_LABEL = {
   error: "错误",
 };
 
-/** 把 0~1 强度翻成「把握」白话 */
+/** 把 0~1 强度翻成「把握」白话；只在策略没有概率校准表时用得上 */
 function rtSizePlain(strength, direction) {
-  if (direction === "FLAT" || direction == null) {
-    return { size: "没把握" };
-  }
+  if (direction === "FLAT" || direction == null) return "没把握";
   const s = Math.max(0, Math.min(1, Number(strength) || 0));
-  let size;
-  if (s < 0.2) size = "一点把握";
-  else if (s < 0.4) size = "把握不大";
-  else if (s < 0.6) size = "一半把握";
-  else if (s < 0.8) size = "比较有把握";
-  else size = "很有把握";
-  return { size };
+  if (s < 0.2) return "一点把握";
+  if (s < 0.4) return "把握不大";
+  if (s < 0.6) return "一半把握";
+  if (s < 0.8) return "比较有把握";
+  return "很有把握";
+}
+
+/**
+ * 监控卡中心要显示的两行字。
+ *
+ * 有校准表就报上涨概率与该档历史样本数——概率是「历史上因子值落在同一档的样本里
+ * 后来涨了的比例」，样本数决定这个比例可不可信，30 次里涨 20 次和 400 次里涨 260 次
+ * 说服力差得远，只报百分比会误导。没有校准表则退回强度白话，并明说不是概率。
+ */
+function rtConfidence(w) {
+  if (w.state !== "ok") return { head: "—", sub: "" };
+  if (w.prob_up == null) {
+    return {
+      head: rtSizePlain(w.strength, w.direction),
+      sub: w.has_calibration === false ? "无概率校准表" : "",
+    };
+  }
+  const pct = (Number(w.prob_up) * 100).toFixed(0) + "%";
+  const n = Number(w.prob_samples) || 0;
+  const span = w.horizon ? `未来 ${w.horizon} 根` : "未来";
+  let sub = n ? `${span} · 历史样本 ${n.toLocaleString()} 次` : span;
+  if (n && !w.prob_reliable) sub += "（偏少）";
+  return { head: `上涨 ${pct}`, sub, weak: n > 0 && !w.prob_reliable };
 }
 
 function escHtml(s) {
@@ -2459,6 +2457,8 @@ function renderRealtimeGrid(watches) {
         w.state,
         w.direction,
         w.strength,
+        w.prob_up,
+        w.prob_samples,
         w.warn,
         w.message,
         w.last_bar_ts,
@@ -2493,8 +2493,7 @@ function renderRealtimeGrid(watches) {
       const dir = w.state === "ok" ? RT_DIR[w.direction] || RT_DIR.FLAT : null;
       const color = dir ? dir.color : "#7a8a9e";
       const strength = w.state === "ok" ? w.strength || 0 : 0;
-      const dirKey = w.state === "ok" ? w.direction : null;
-      const plain = w.state === "ok" ? rtSizePlain(strength, dirKey) : null;
+      const conf = rtConfidence(w);
       const dirLabel = dir ? dir.label : RT_STATE_LABEL[w.state] || w.state;
       const dirCls = dir ? dir.cls : "rt-flat";
       const srcLabel = (rtSourceById[w.source] || {}).label || w.source;
@@ -2508,7 +2507,6 @@ function renderRealtimeGrid(watches) {
         w.state !== "ok" && displayMsg
           ? `<div class="rt-msg">${escHtml(displayMsg)}</div>`
           : "";
-      const sizeText = plain ? plain.size : "—";
       return `
     <div class="rt-card ${dirCls}" data-id="${escHtml(w.id)}">
       <button class="rt-remove" data-remove="${escHtml(w.id)}" title="移除监控">×</button>
@@ -2520,10 +2518,11 @@ function renderRealtimeGrid(watches) {
       <div class="rt-gauge">
         ${halfRingGauge(strength, color)}
         <div class="rt-gauge-center">
-          <div class="rt-strength">${escHtml(sizeText)}</div>
+          <div class="rt-strength${conf.weak ? " rt-weak" : ""}">${escHtml(conf.head)}</div>
           <div class="rt-dir ${dirCls}">${dirLabel}</div>
         </div>
       </div>
+      ${conf.sub ? `<div class="rt-samples${conf.weak ? " rt-weak" : ""}">${escHtml(conf.sub)}</div>` : ""}
       <div class="rt-meta">
         <span class="rt-meta-item">因子 <b>${factorText}</b></span>
         <span class="rt-meta-item">${escHtml(w.strategy_name)}</span>

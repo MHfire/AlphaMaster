@@ -114,6 +114,27 @@ def _apply_data_file_fallback(
     return payload
 
 
+def _calibration_summary(calibration: Any) -> dict[str, Any] | None:
+    """把校准表压成前端够用的几个数，完整分档留给实时信号自己去读。
+
+    列表页只需要回答「这条策略能不能输出概率、样本够不够」，
+    把十档明细一并塞进每次列表响应纯属浪费。
+    """
+    if not isinstance(calibration, dict):
+        return None
+    bins = calibration.get("bins") or []
+    if not bins:
+        return None
+    return {
+        "n_bins": len(bins),
+        "n_samples": calibration.get("n_samples"),
+        "base_rate": calibration.get("base_rate"),
+        "horizon": calibration.get("horizon"),
+        # 训练中途建的表随时会被更好的公式顶掉，跑满训练后才是最终版
+        "is_final": bool(calibration.get("is_final")),
+    }
+
+
 def inspect_strategy_file(
     path: str,
     *,
@@ -149,11 +170,13 @@ def inspect_strategy_file(
     timeframe = None
     data_file = None
     mode = None
+    calibration = None
     if isinstance(data, dict):
         formula_decoded = data.get("formula_decoded") or _decode_formula(formula)
         timeframe = data.get("timeframe")
         data_file = data.get("data_file")
         mode = data.get("mode")
+        calibration = data.get("calibration")
     if not timeframe:
         timeframe = name_timeframe
 
@@ -178,6 +201,7 @@ def inspect_strategy_file(
         "best_score": best_score,
         "vocab_version": vocab_version,
         "formula_decoded": formula_decoded,
+        "calibration": _calibration_summary(calibration),
         "valid": True,
         "message": "",
     }
@@ -270,6 +294,11 @@ def sync_best_strategy_for_symbol(
         for key in ("timeframe", "data_file", "mode", "train_steps"):
             if strat.get(key) is not None:
                 payload[key] = strat[key]
+        # 校准表的分档绑定具体公式。若这次选出的最优公式来自检查点或导出文件
+        # （与策略文件里的不是同一条），旧表就对不上号，宁可不带也不能误用。
+        cal = strat.get("calibration")
+        if cal and strat.get("formula") == best_formula:
+            payload["calibration"] = cal
     payload = _apply_data_file_fallback(payload, data_file_hint=data_file_hint)
     # 周期缺失时 payload 里可能补出周期，据此把文件写到正确的产物键上
     out_path = strategy_path_for_symbol(symbol, payload.get("timeframe") or timeframe)

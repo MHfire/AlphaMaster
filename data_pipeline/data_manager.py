@@ -16,6 +16,19 @@ from config import Config
 from data_pipeline.fetcher import MT5DataFetcher
 
 
+def target_horizon() -> int:
+    """读取预测跨度（bar 数）。唯一真源是 ModelConfig.TARGET_HORIZON。
+
+    延迟导入 + 兜底，避免 data_pipeline 在缺少 torch 扩展或独立测试场景下
+    因 model_core 导入链失败而整个不可用。
+    """
+    try:
+        from model_core.config import ModelConfig
+        return max(1, int(ModelConfig.TARGET_HORIZON))
+    except Exception:  # noqa: BLE001
+        return 1
+
+
 class MT5DataManager:
     """多品种数据管理器。
 
@@ -89,7 +102,9 @@ class MT5DataManager:
         self._raw_dict = self._build_raw_dict(aligned)
 
         # ── 步骤 4：计算 target_ret ───────────────────────────────────
-        self._target_ret = self._compute_target_ret(self._raw_dict["open"])
+        self._target_ret = self._compute_target_ret(
+            self._raw_dict["open"], horizon=target_horizon()
+        )
 
         logger.info(
             f"Data loaded. raw_dict shape: N={len(self._symbols)}, "
@@ -303,33 +318,43 @@ class MT5DataManager:
         return raw_dict
 
     @staticmethod
-    def _compute_target_ret(open_tensor: torch.Tensor) -> torch.Tensor:
+    def _compute_target_ret(
+        open_tensor: torch.Tensor, horizon: int = 1
+    ) -> torch.Tensor:
         """计算目标收益率张量。
 
-        target_ret[n, t] = log(open[n, t+2] / open[n, t+1])，对 t ∈ [0, T-3]
-        最后两个位置（t = T-2, T-1）设为 0（边界）。
+        target_ret[n, t] = log(open[n, t+1+H] / open[n, t+1])，对 t ∈ [0, T-2-H]
+        最后 H+1 个位置设为 0（边界）。
+
+        起点固定为 open[t+1] 而非 open[t]：因子在第 t 根 bar 收盘时才算得出，
+        最早只能在 t+1 根开盘时建仓，因此 t → t+1 这段收益不可获取。这个滞后
+        与 backtest_viz/engine.py 的成交价对齐逻辑必须保持一致。
+
+        horizon=1 时退化为 log(open[t+2] / open[t+1])，即历史默认行为。
 
         Args:
             open_tensor: 形状 [N, T] 的 open 价格张量（float32）。
+            horizon:     预测跨度（bar 数），>= 1。
 
         Returns:
             形状 [N, T] 的 target_ret 张量（float32）。
         """
         n, t = open_tensor.shape
         target = torch.zeros(n, t, dtype=torch.float32)
+        h = max(1, int(horizon))
 
-        if t >= 3:
-            # open[t+2] 对应索引 2..T-1，open[t+1] 对应索引 1..T-2
-            numerator   = open_tensor[:, 2:]    # [N, T-2]
-            denominator = open_tensor[:, 1:-1]  # [N, T-2]
+        if t >= h + 2:
+            # open[t+1+H] 对应索引 1+H..T-1，open[t+1] 对应索引 1..T-1-H
+            numerator   = open_tensor[:, 1 + h:]   # [N, T-1-H]
+            denominator = open_tensor[:, 1:t - h]  # [N, T-1-H]
 
             # 防止除以零（价格理应 > 0，但防御性处理）
             safe_denom = denominator.clone()
             safe_denom[safe_denom == 0] = 1.0
 
-            log_ret = torch.log(numerator / safe_denom)  # [N, T-2]
-            target[:, :t - 2] = log_ret
+            log_ret = torch.log(numerator / safe_denom)  # [N, T-1-H]
+            target[:, :t - 1 - h] = log_ret
 
-        # 最后两个时间步已在初始化时设为 0（torch.zeros）
+        # 最后 H+1 个时间步已在初始化时设为 0（torch.zeros）
 
         return target

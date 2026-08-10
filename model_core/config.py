@@ -43,6 +43,24 @@ class ModelConfig:
     # ── 特征维度（由 vocab.py 自动派生，无需手动修改）──────────────────
     INPUT_DIM: int = FORMULA_VOCAB.feature_count  # == 10
 
+    # ── 预测跨度（target horizon）──────────────────────────────────────
+    # target_ret[t] = log(open[t+1+H] / open[t+1])，即「未来 H 根 bar 的累计收益」。
+    # H=1 退化为历史默认（单根 bar）。纯预测模式下通常取 3~5：
+    #   - 15min 数据 H=5 约 75 分钟
+    #   - 日线数据 H=5 即一周
+    # 注意：H > 1 时相邻样本的预测区间重叠 H-1 根，target 存在自相关，
+    # WF_GAP 必须 >= H 才能保证验证段不偷看训练段（见下方 WF_GAP）。
+    TARGET_HORIZON: int = 5
+
+    # forecast 模式冠军门控：交易模式看仓位暴露度，预测模式没有仓位，
+    # 改看因子分布本身有没有区分度。
+    #   MIN_FACTOR_STD    ：低于此标准差视为常数因子。
+    #   MIN_FACTOR_SPREAD ：(P90-P10)/std 低于此值说明取值挤成一坨，
+    #                       分十档时档位边界重合，分层与概率校准都做不出来。
+    #                       正态分布该比值约 2.56，取 1.0 只拦极端退化的情形。
+    FORECAST_MIN_FACTOR_STD:    float = 1e-3
+    FORECAST_MIN_FACTOR_SPREAD: float = 1.0
+
     # ── Reward：Sortino 为主，IC 做门控 ──────────────────────────────────
     # IC_NEG_MULT 0.30→0.50：0.30 对反向因子惩罚过重，可能误杀非线性高收益因子。
     # 收益优先模式下，只要年化收益是正的，适当负 IC 可以接受。
@@ -61,7 +79,13 @@ class ModelConfig:
     #             新增反转奖励(0.20，奖励低/负因子自相关)和多空对称检查(0.15)。
     #             原因：外汇H1以震荡为主，趋势算子效果差，需引导模型偏好
     #             均值回归信号而非追涨杀跌。
-    REWARD_MODE:       str = "ftmo"
+    # "forecast": 纯预测（2026-08-10）——不模拟下单，只回答「未来 TARGET_HORIZON
+    #             根 bar 更可能涨还是跌」。评分只含 IC、分段 IC 稳定性、方向命中率
+    #             超基线部分、前后半段一致性；年化收益/Sortino/Calmar/换手/成本
+    #             全部剔除。A 股 T+1 且只能做多，交易类指标既不可执行也会把搜索
+    #             带偏到「恰好在历史行情下赚钱」的因子上。
+    #             注意：该模式的 best_score 与其它模式不可比，需重新训练。
+    REWARD_MODE:       str = "forecast"
 
     # ── 熵保护（大空间加强版）──────────────────────────────────────────
     # ENTROPY_COEFF_MAX 0.5→1.0：加倍探索压力，对抗大 vocab 的过早收敛。
@@ -135,13 +159,14 @@ class ModelConfig:
 
     # ── Walk-Forward Gap ───────────────────────────────────────────────
     # P2-6 修复说明：gap 必须按 target_horizon 标定，且与 CPCV purge gap 统一。
-    # 当前 target_horizon=2（data_manager 用 log(open[t+2]/open[t+1]) 作 target_ret），
-    # gap=20 相当于 10 个「真实预测步」——对 H1 数据足够，但若切换到 D1/15min
-    # 需要重新评估。CPCV 模式（未实现）的 purge gap 应等于 WF_GAP，避免两套阈值。
+    # target_ret 用 log(open[t+1+H]/open[t+1])，相邻样本的预测区间重叠 H-1 根，
+    # 若 gap < H 则验证段的答案会部分落在训练段内，val_score 不再严格 OOS。
+    # 因此 gap 取 max(20, 2H)：既保留原先 H1 数据的经验值，又随 horizon 放大。
+    # CPCV 模式（未实现）的 purge gap 应等于 WF_GAP，避免两套阈值。
     # 调整时同时检查：
     #   1. engine.py _build_walk_forward_folds 的 val_start = train_end + gap
     #   2. fold_size 应 >> gap（建议 fold_size >= 5*gap）以保证 val 有效性
-    WF_GAP: int = 20
+    WF_GAP: int = max(20, 2 * TARGET_HORIZON)
 
     # ── 公式结构约束（2026-07-05 新增）──────────────────────────────────
     # 背景：index 组因子因 TS_RANK 连续使用退化为 beta 因子（91.8% 做多），

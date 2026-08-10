@@ -21,6 +21,12 @@ _DIR_CN = {
     "FLAT": "不确定",
 }
 
+# 档内样本低于此数时概率不够稳，文案要加一句提醒
+try:
+    from strategy_manager.live_signal import MIN_PROB_SAMPLES as _MIN_RELIABLE_SAMPLES
+except Exception:  # noqa: BLE001
+    _MIN_RELIABLE_SAMPLES = 30
+
 
 def direction_cn(direction: str | None) -> str:
     if not direction:
@@ -29,6 +35,10 @@ def direction_cn(direction: str | None) -> str:
 
 
 def strength_cn(strength: float | None, direction: str | None) -> str:
+    """因子强度的白话描述。
+
+    仅在策略没有概率校准表时使用——那时只能说「信号强弱」，说不出概率。
+    """
     if direction == "FLAT" or direction is None:
         return "没把握"
     s = max(0.0, min(1.0, float(strength or 0.0)))
@@ -41,6 +51,28 @@ def strength_cn(strength: float | None, direction: str | None) -> str:
     if s < 0.8:
         return "比较有把握"
     return "很有把握"
+
+
+def confidence_cn(
+    prob_up: float | None,
+    prob_samples: int | None,
+    strength: float | None,
+    direction: str | None,
+    horizon: int | None = None,
+) -> str:
+    """把握程度的一句话描述，有概率就报概率，没有才退回强度白话。
+
+    概率是「历史上因子值落在同一档的样本里，后来涨了的比例」，附样本数是因为
+    30 次里涨 20 次和 400 次里涨 260 次说服力差得远，只报百分比会误导。
+    """
+    if prob_up is None:
+        return strength_cn(strength, direction)
+    n = int(prob_samples or 0)
+    span = f"未来 {horizon} 根 bar " if horizon else "未来"
+    tail = f"，历史同类样本 {n} 次" if n else ""
+    if n and n < _MIN_RELIABLE_SAMPLES:
+        tail += "（样本偏少，仅供参考）"
+    return f"{span}上涨概率 {prob_up:.0%}{tail}"
 
 
 def _gen_sign(secret: str, timestamp: int) -> str:
@@ -116,6 +148,9 @@ def notify_direction_flip(
     new_direction: str,
     strength: float | None = None,
     factor_value: float | None = None,
+    prob_up: float | None = None,
+    prob_samples: int | None = None,
+    horizon: int | None = None,
 ) -> tuple[bool, str]:
     """信号方向发生转折时推送提醒。"""
     settings = load_settings()
@@ -126,14 +161,15 @@ def notify_direction_flip(
 
     prev_cn = direction_cn(prev_direction)
     new_cn = direction_cn(new_direction)
-    grasp = strength_cn(strength, new_direction)
+    grasp = confidence_cn(prob_up, prob_samples, strength, new_direction, horizon)
     factor_s = f"{factor_value:+.4f}" if factor_value is not None else "—"
 
     text = (
-        f"【AlphaMaster 信号转折】\n"
+        f"【AlphaMaster 预测转向】\n"
         f"{symbol} · {timeframe}\n"
         f"上次判断：{prev_cn}\n"
-        f"本次判断：{new_cn}（{grasp}）\n"
+        f"本次判断：{new_cn}\n"
+        f"{grasp}\n"
         f"策略：{strategy_name}\n"
         f"因子：{factor_s}"
     )

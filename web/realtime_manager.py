@@ -110,13 +110,18 @@ def _ensure_closed_bars(bars: list, timeframe: str, now: float | None = None) ->
 def _load_strategy_meta(path: str) -> dict[str, Any]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if isinstance(data, list):
-        return {"formula": data, "vocab_version": "legacy", "symbol": None, "timeframe": None, "best_score": None}
+        return {"formula": data, "vocab_version": "legacy", "symbol": None,
+                "timeframe": None, "best_score": None, "calibration": None}
+    cal = data.get("calibration")
     return {
         "formula": data.get("formula"),
         "vocab_version": data.get("vocab_version"),
         "symbol": data.get("symbol"),
         "timeframe": data.get("timeframe"),
         "best_score": data.get("best_score"),
+        # 「因子值 → 上涨概率」映射表，训练末尾生成；老策略文件没有这个字段，
+        # 此时实时页只能给仓位口径，不报概率。
+        "calibration": cal if isinstance(cal, dict) and cal.get("bins") else None,
     }
 
 
@@ -134,9 +139,15 @@ class WatchTask:
     strategy_timeframe: str | None
     best_score: float | None
     cadence_s: int
+    # 概率校准表；None 表示该策略训练时没生成，实时只能给仓位口径
+    calibration: dict[str, Any] | None = None
     # 运行时状态
     state: str = "pending"          # pending|ok|insufficient|error
     direction: str | None = None
+    prob_up: float | None = None
+    prob_samples: int | None = None
+    prob_reliable: bool = False
+    horizon: int | None = None
     strength: float | None = None
     position: float | None = None
     factor_value: float | None = None
@@ -163,6 +174,11 @@ class WatchTask:
             "best_score": self.best_score,
             "state": self.state,
             "direction": self.direction,
+            "prob_up": self.prob_up,
+            "prob_samples": self.prob_samples,
+            "prob_reliable": self.prob_reliable,
+            "horizon": self.horizon,
+            "has_calibration": self.calibration is not None,
             "strength": self.strength,
             "position": self.position,
             "factor_value": self.factor_value,
@@ -179,6 +195,8 @@ class WatchTask:
             "warn": self.warn,
             "threshold": min_exposure(),
             "history": list(self.history),
+            # history 里存的是概率还是强度，取决于策略有没有校准表
+            "history_kind": "prob" if self.prob_up is not None else "strength",
         }
 
     def persist_dict(self) -> dict[str, Any]:
@@ -262,6 +280,8 @@ class RealtimeManager:
             warn = f"词表版本不符（{meta['vocab_version']} vs {VOCAB_VERSION}），信号可能失真"
         elif meta.get("symbol") and meta["symbol"] != symbol:
             warn = f"该因子为 {meta['symbol']} 训练，跨品种运行仅供参考"
+        elif not meta.get("calibration"):
+            warn = "该策略没有概率校准表（训练时未生成），只能给因子强度，无法给上涨概率"
 
         task = WatchTask(
             id=task_id,
@@ -276,6 +296,7 @@ class RealtimeManager:
             strategy_timeframe=meta.get("timeframe"),
             best_score=meta.get("best_score"),
             cadence_s=_cadence_for(timeframe),
+            calibration=meta.get("calibration"),
             warn=warn,
             next_due=0.0,
         )
@@ -374,7 +395,7 @@ class RealtimeManager:
                 return
             last_ts = bars[-1].ts
             raw = bars_to_raw_dict(bars)
-            result = evaluate_signal(task.formula, raw)
+            result = evaluate_signal(task.formula, raw, calibration=task.calibration)
 
             task.state = result.get("state", "error")
             task.message = result.get("message", "")
@@ -385,10 +406,18 @@ class RealtimeManager:
                 new_dir = result["direction"]
                 prev_dir = task.direction
                 task.direction = new_dir
+                task.prob_up = result.get("prob_up")
+                task.prob_samples = result.get("prob_samples")
+                task.prob_reliable = bool(result.get("prob_reliable"))
+                task.horizon = result.get("horizon")
                 task.strength = result["strength"]
                 task.position = result["position"]
                 task.factor_value = result["factor_value"]
-                task.history.append(round(result["strength"], 4))
+                # 有概率就画概率曲线，没有才退回强度，避免两种量纲混在同一条线上
+                task.history.append(
+                    round(task.prob_up, 4) if task.prob_up is not None
+                    else round(result["strength"], 4)
+                )
                 # 已有上次方向且发生转折时推飞书（首次算出方向不打扰）
                 if prev_dir and new_dir and prev_dir != new_dir:
                     try:
@@ -402,6 +431,9 @@ class RealtimeManager:
                             new_direction=new_dir,
                             strength=task.strength,
                             factor_value=task.factor_value,
+                            prob_up=task.prob_up,
+                            prob_samples=task.prob_samples,
+                            horizon=task.horizon,
                         )
                     except Exception:
                         pass

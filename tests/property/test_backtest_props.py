@@ -13,6 +13,20 @@ import pytest
 from hypothesis import given, settings, strategies as st, assume
 
 from model_core.backtest import MT5Backtest
+from model_core.config import ModelConfig
+
+
+@pytest.fixture(autouse=True)
+def _trade_reward_mode():
+    """这两条性质讲的都是换手率与成本，只有交易评分口径下才成立。
+
+    默认口径已切到 forecast（纯预测），那条路径根本不算仓位和换手，两个信号会得
+    同一个分数。这里把口径钉回交易模式，测的才是这两条性质本身。
+    """
+    original = ModelConfig.REWARD_MODE
+    ModelConfig.REWARD_MODE = "ftmo"
+    yield
+    ModelConfig.REWARD_MODE = original
 
 
 # ── Property 6: 回测 80/20 分割不变量 ────────────────────────────────────────

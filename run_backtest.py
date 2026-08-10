@@ -9,6 +9,13 @@ run_backtest.py — 多因子组合回测（含手续费/滑点、夏普、资�
         # 若策略 JSON 内含 data_file 字段，可省略 --data-file
     python run_backtest.py --commission 0.02 --slippage 0.01
         # 单边手续费/滑点（单位 %），默认 0.02 / 0.01
+    python run_backtest.py --strategy-file ... --mode forecast
+        # 预测体检：不模拟下单，只统计涨跌方向判断得准不准，
+        # 产出 backtest_output/forecast_report.json
+
+两种模式：
+    trade    （默认）资金曲线 + 夏普/索提诺 + 逐笔交易，回答「能赚多少」
+    forecast 命中率 + IC + 分层单调性 + 概率校准，回答「判断得准不准」
 """
 
 import json, sys, math
@@ -318,6 +325,119 @@ def export_equity_json(
     return str(path)
 
 
+# ── 预测体检 ──────────────────────────────────────────────────────────────────
+
+def run_forecast(vm, feat, raw_dict, syms, symbol_formulas, output_dir: str):
+    """预测模式：不模拟下单，只统计涨跌方向判断得准不准。"""
+    from model_core.forecast_eval import evaluate_forecast
+    from model_core.config import ModelConfig
+
+    factors = []
+    used_syms = []
+    for i, sym in enumerate(syms):
+        if sym not in symbol_formulas:
+            print(f"  [跳过] {sym}（无策略）")
+            continue
+        res = vm.execute(symbol_formulas[sym], feat[i:i + 1])
+        if res is None:
+            print(f"  [跳过] {sym}（公式无法求值）")
+            continue
+        factors.append(res[0])
+        used_syms.append(sym)
+
+    if not used_syms:
+        print("[ERROR] 没有可评估的因子"); sys.exit(1)
+
+    H = ModelConfig.TARGET_HORIZON
+    print(f"\n开始预测体检：预测跨度 H={H} 根 bar，"
+          f"统计只在 walk-forward 验证段上进行\n")
+
+    factor_tensor = torch.stack(factors)
+    sub_raw = {
+        k: torch.stack([v[syms.index(s)] for s in used_syms])
+        for k, v in raw_dict.items()
+    }
+    report = evaluate_forecast(factor_tensor, sub_raw, used_syms)
+    for sym in used_syms:
+        report["symbols"][sym]["formula"] = symbol_formulas[sym]
+        report["symbols"][sym]["readable"] = decode_formula(symbol_formulas[sym])
+
+    print(f"{'='*62}")
+    print("  预测体检报告")
+    print(f"{'='*62}")
+    head = (f"{'品种':12s} {'样本':>7} {'平衡命中':>9} {'超额':>8} "
+            f"{'涨命中':>8} {'跌命中':>8} {'IC':>8} {'单调性':>8} {'p值':>9}")
+    print(f"  {head}")
+    print(f"  {'─'*84}")
+    for sym in used_syms:
+        s = report["symbols"][sym]
+        hit = s.get("hit") or {}
+        if not hit.get("baseline"):
+            print(f"  {sym:12s} 数据不足，无法评估")
+            continue
+        mono = s["deciles"].get("monotonicity")
+        mono_s = f"{mono:+8.3f}" if mono is not None else f"{'—':>8}"
+        print(f"  {sym:12s} "
+              f"{hit['n_samples']:7d} "
+              f"{hit['balanced']:9.2%} "
+              f"{hit['edge']:+8.2%} "
+              f"{hit['hit_on_up']:8.2%} "
+              f"{hit['hit_on_down']:8.2%} "
+              f"{s['ic']:+8.4f} "
+              f"{mono_s} "
+              f"{hit['p_value']:9.4f}")
+
+    print(f"\n  说明：")
+    print(f"    平衡命中 = 涨样本命中率与跌样本命中率的均值，基线固定 50%。")
+    print(f"               不用整体命中率是因为涨跌样本不平衡——"
+          f"H={H} 下多数窗口是跌的，")
+    print(f"               「永远猜跌」整体命中率就很高，那是样本结构不是预测力。")
+    print(f"    单调性   = 因子值分十档后各档未来收益的秩相关，越接近 1 越可靠；")
+    print(f"               显示「—」表示因子取值级数太少（如含 IF_GT 的阶梯型公式），")
+    print(f"               实际档数不足 3 档，这项测不出来，不代表不单调")
+    print(f"    p 值     = 已按 horizon={H} 折算有效样本数，"
+          f"重叠区间不重复计数；> 0.05 视为与运气无异")
+    print(f"{'='*62}\n")
+
+    for sym in used_syms:
+        s = report["symbols"][sym]
+        if not (s.get("hit") or {}).get("n_samples"):
+            continue
+        print(f"  【{sym}】IC 随预测跨度的衰减：")
+        for d in s["ic_decay"]:
+            print(f"    H={d['horizon']:<3d} IC={d['ic']:+.4f}  样本 {d['n']}")
+        months = s.get("ic_monthly") or []
+        if months:
+            # 按年汇总月度 IC：单月噪声太大看不出趋势，逐年才看得出「哪年开始失效」
+            by_year: dict[str, list[float]] = {}
+            for m in months:
+                by_year.setdefault(m["month"][:4], []).append(m["ic"])
+            print(f"  【{sym}】IC 逐年（每年由月度 IC 平均而来，看是否逐年失效）：")
+            for yr in sorted(by_year):
+                vals = by_year[yr]
+                print(f"    {yr}  IC={sum(vals)/len(vals):+.4f}  {len(vals)} 个月")
+        print(f"  【{sym}】分层测试（因子值从低到高）：")
+        for b in s["deciles"]["bins"]:
+            print(f"    第{b['bin']:>2d}档  样本 {b['n']:>6d}  "
+                  f"平均收益 {b['mean_ret']:+.5f}  上涨占比 {b['up_rate']:.1%}")
+        print(f"  【{sym}】行情状态分组：")
+        for g in s["regimes"]:
+            if g["balanced"] is None:
+                print(f"    {g['regime']}  样本 {g['n']} 不足，跳过")
+            else:
+                print(f"    {g['regime']}  样本 {g['n']:>6d}  "
+                      f"平衡命中 {g['balanced']:.2%}  "
+                      f"实际上涨占比 {g['up_rate']:.1%}  IC={g['ic']:+.4f}")
+        print()
+
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    rp = f"{output_dir}/forecast_report.json"
+    with open(rp, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2, ensure_ascii=False)
+    print(f"  JSON 报告已保存 → {rp}")
+    print("完成。\n")
+
+
 # ── 主流程 ────────────────────────────────────────────────────────────────────
 
 def main():
@@ -332,6 +452,7 @@ def main():
     data_file_arg = None
     commission_pct = DEFAULT_COMMISSION_PCT
     slippage_pct = DEFAULT_SLIPPAGE_PCT
+    mode = "trade"
     for i, arg in enumerate(sys.argv):
         if arg == "--strategy-file" and i + 1 < len(sys.argv):
             strategy_file = sys.argv[i + 1]
@@ -341,15 +462,23 @@ def main():
             commission_pct = float(sys.argv[i + 1])
         elif arg == "--slippage" and i + 1 < len(sys.argv):
             slippage_pct = float(sys.argv[i + 1])
+        elif arg == "--mode" and i + 1 < len(sys.argv):
+            mode = sys.argv[i + 1].strip().lower()
+
+    if mode not in ("trade", "forecast"):
+        print(f"[ERROR] 未知模式: {mode}（可选 trade / forecast）"); sys.exit(1)
 
     if commission_pct < 0 or slippage_pct < 0:
         print("[ERROR] 手续费/滑点不能为负"); sys.exit(1)
     cost_rate_all = (commission_pct + slippage_pct) / 100.0
-    print(
-        f"\n交易成本（单边）: "
-        f"手续费={commission_pct:g}%  滑点={slippage_pct:g}%  "
-        f"→ cost_rate={cost_rate_all:.8f}"
-    )
+    if mode == "forecast":
+        print("\n评估模式: 预测体检（不模拟下单，交易成本不参与计算）")
+    else:
+        print(
+            f"\n交易成本（单边）: "
+            f"手续费={commission_pct:g}%  滑点={slippage_pct:g}%  "
+            f"→ cost_rate={cost_rate_all:.8f}"
+        )
     print("数据模式: 强制离线 Parquet（不连接 MT5）")
 
     # ── 2. 加载策略 ─────────────────────────────────────────────────
@@ -464,6 +593,10 @@ def main():
     # 因果特征化：_robust_norm 现为滚动窗口实现，传入全量序列是安全的
     # 每个时间步 t 的归一化参数只依赖 [t-w+1..t]，无 look-ahead
     feat = MT5FeatureEngineer.compute_features(raw_dict)  # [N, F, T]，因果安全
+
+    if mode == "forecast":
+        run_forecast(vm, feat, raw_dict, syms, symbol_formulas, OUTPUT_DIR)
+        return
 
     results_map = {}
     backtest_results = []

@@ -35,7 +35,17 @@ BACKTEST_PHASES: list[tuple[str, str]] = [
     ("chart", "生成图表"),
     ("done", "完成"),
 ]
+# 预测体检没有图表阶段，统计算完直接出报告
+FORECAST_PHASES: list[tuple[str, str]] = [
+    ("init", "初始化"),
+    ("cost", "评估模式"),
+    ("strategy", "加载策略"),
+    ("data", "加载行情数据"),
+    ("compute", "统计预测准确度"),
+    ("done", "完成"),
+]
 _PHASE_KEYS = [p[0] for p in BACKTEST_PHASES]
+_FORECAST_PHASE_KEYS = [p[0] for p in FORECAST_PHASES]
 
 
 class JobState(str, Enum):
@@ -52,6 +62,7 @@ class BacktestJob:
     symbol: str
     commission_pct: float = 0.02
     slippage_pct: float = 0.01
+    mode: str = "trade"
     state: JobState = JobState.RUNNING
     pid: int | None = None
     log_path: str = ""
@@ -66,6 +77,7 @@ class BacktestJob:
             "symbol": self.symbol,
             "commission_pct": self.commission_pct,
             "slippage_pct": self.slippage_pct,
+            "mode": self.mode,
             "state": self.state.value,
             "pid": self.pid,
             "log_path": self.log_path,
@@ -88,14 +100,17 @@ class BacktestManager:
         with self._lock:
             self._refresh_state()
             job_dict = self._job.to_dict() if self._job else None
-        phase_key, phase_label, phase_idx = self._current_phase()
+        mode = (job_dict or {}).get("mode", "trade")
+        phases = FORECAST_PHASES if mode == "forecast" else BACKTEST_PHASES
+        phase_key, phase_label, phase_idx = self._current_phase(mode)
         return {
             "active": self._job is not None and self._job.state == JobState.RUNNING,
             "job": job_dict,
+            "mode": mode,
             "phase": phase_key,
             "phase_label": phase_label,
             "phase_index": phase_idx,
-            "phase_total": len(BACKTEST_PHASES),
+            "phase_total": len(phases),
         }
 
     def start(
@@ -104,6 +119,7 @@ class BacktestManager:
         data_file: str | None = None,
         commission_pct: float = 0.02,
         slippage_pct: float = 0.01,
+        mode: str = "trade",
     ) -> BacktestJob:
         with self._lock:
             self._refresh_state()
@@ -118,6 +134,10 @@ class BacktestManager:
             ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
             log_path = LOG_DIR / f"backtest_{ts}.log"
 
+            mode = (mode or "trade").strip().lower()
+            if mode not in ("trade", "forecast"):
+                raise RuntimeError(f"未知回测模式: {mode}")
+
             cmd = [
                 sys.executable,
                 "-u",
@@ -128,6 +148,8 @@ class BacktestManager:
                 str(commission_pct),
                 "--slippage",
                 str(slippage_pct),
+                "--mode",
+                mode,
             ]
             if not data_file:
                 raise RuntimeError(
@@ -160,6 +182,7 @@ class BacktestManager:
                 symbol=symbol,
                 commission_pct=float(commission_pct),
                 slippage_pct=float(slippage_pct),
+                mode=mode,
                 pid=self._proc.pid,
                 log_path=str(log_path.relative_to(PROJECT_ROOT)).replace("\\", "/"),
                 started_at=datetime.now(timezone.utc).isoformat(),
@@ -180,28 +203,31 @@ class BacktestManager:
                     pass
             return True
 
-    def _current_phase(self) -> tuple[str, str, int]:
+    def _current_phase(self, mode: str = "trade") -> tuple[str, str, int]:
         """根据日志内容推断当前回测阶段。"""
+        phases = FORECAST_PHASES if mode == "forecast" else BACKTEST_PHASES
+        keys = _FORECAST_PHASE_KEYS if mode == "forecast" else _PHASE_KEYS
         lines = self.tail_log(200)
         if not lines:
             return ("init", "初始化", 0)
         text = "\n".join(lines)
         # 从后往前匹配最靠后的阶段关键字
         detected = "init"
-        if "交易成本" in text or "手续费=" in text:
+        if "交易成本" in text or "手续费=" in text or "评估模式" in text:
             detected = "cost"
         if "加载各品种策略" in text or re.search(r"score=", text) or "模式:" in text:
             detected = "strategy"
         if "正在加载数据" in text:
             detected = "data"
-        if re.search(r"品种:\s*\[", text) or "多因子回测报告" in text:
+        if (re.search(r"品种:\s*\[", text) or "多因子回测报告" in text
+                or "开始预测体检" in text or "预测体检报告" in text):
             detected = "compute"
-        if "生成 K 线图" in text or "张缩放图" in text:
+        if mode != "forecast" and ("生成 K 线图" in text or "张缩放图" in text):
             detected = "chart"
         if "完成。" in text or "JSON 报告已保存" in text:
             detected = "done"
-        idx = _PHASE_KEYS.index(detected) if detected in _PHASE_KEYS else 0
-        label = BACKTEST_PHASES[idx][1]
+        idx = keys.index(detected) if detected in keys else 0
+        label = phases[idx][1]
         return (detected, label, idx)
 
     def tail_log(self, lines: int = 200) -> list[str]:

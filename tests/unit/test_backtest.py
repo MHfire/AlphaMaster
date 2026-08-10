@@ -11,6 +11,21 @@ import pytest
 import torch
 
 from model_core.backtest import MT5Backtest
+from model_core.config import ModelConfig
+
+
+@pytest.fixture(autouse=True)
+def _trade_reward_mode():
+    """本文件测的是交易口径下的 PnL、换手惩罚与 80/20 分割。
+
+    默认评分口径已切到 forecast（纯预测），那条路径不模拟下单，也就没有仓位、
+    换手和成本可言，恒定因子与交替因子会得同一个分数。这里把口径钉回交易模式，
+    测的才是这些性质本身；预测口径的评估另见 model_core/forecast_eval.py。
+    """
+    original = ModelConfig.REWARD_MODE
+    ModelConfig.REWARD_MODE = "ftmo"
+    yield
+    ModelConfig.REWARD_MODE = original
 
 
 # ─────────────────────────────────────────────────────────────────────────────

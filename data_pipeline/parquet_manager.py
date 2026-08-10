@@ -9,7 +9,7 @@ import torch
 from loguru import logger
 
 from config import Config
-from data_pipeline.data_manager import MT5DataManager
+from data_pipeline.data_manager import MT5DataManager, target_horizon
 from model_core.features import MT5FeatureEngineer
 from utils.naming import CANONICAL_TIMEFRAMES, TIMEFRAME_ALIASES, normalize_timeframe
 
@@ -139,11 +139,15 @@ class ParquetDataManager:
             dtype=torch.int64,
         )
 
+        horizon = target_horizon()
         self._raw_dict = raw
-        self._target_ret = MT5DataManager._compute_target_ret(raw["open"])
+        self._target_ret = MT5DataManager._compute_target_ret(
+            raw["open"], horizon=horizon
+        )
         logger.info(
             f"[数据] 已加载 {self.symbol} {self.timeframe}，"
-            f"共 {raw['open'].shape[1]} 根K线，文件 {self.file_path.name}"
+            f"共 {raw['open'].shape[1]} 根K线，预测跨度 {horizon} 根，"
+            f"文件 {self.file_path.name}"
         )
 
     @property

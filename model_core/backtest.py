@@ -29,6 +29,14 @@ _SORTINO_CLIP        = 20.0
 
 _SECONDS_PER_YEAR = 365.25 * 86400.0
 
+# ── forecast 模式常量 ──────────────────────────────────────────────────
+# IC 0.10 是单因子的优秀水平，缩放后约等于 1.0，与其它评分项同量级。
+_FORECAST_IC_SCALE = 10.0
+# 命中率超基线 5 个百分点已经很强，缩放后约等于 1.0。
+_FORECAST_HIT_SCALE = 20.0
+# 统计量至少需要这么多根 bar 才有意义，否则相关系数噪声主导。
+_FORECAST_MIN_CHUNK_BARS = 30
+
 
 def estimate_periods_per_year(times) -> int:
     """从时间戳序列估计「每年 bar 数」（年化因子）。
@@ -420,7 +428,15 @@ class MT5Backtest:
         val_score：用于选冠军，加入 OOS Sortino 门控：
           - OOS Sortino <= 0：乘以 0.1~0.5 惩罚，强制冠军必须在验证段盈利
           - OOS Sortino > 0：乘以最多 1.2 奖励
+
+        forecast 模式下不存在仓位与盈亏，门控改用验证段 IC 方向。
         """
+        if ModelConfig.REWARD_MODE == "forecast":
+            return self._evaluate_fold_forecast(
+                factors, target_ret,
+                train_start, train_end, val_start, val_end,
+            )
+
         position = compute_target_positions_stateless(factors)  # neutral band
 
         prev_pos = torch.roll(position, 1, dims=1)
@@ -461,6 +477,47 @@ class MT5Backtest:
 
         return train_score, val_score
 
+    def _evaluate_fold_forecast(
+        self,
+        factors:     Tensor,
+        target_ret:  Tensor,
+        train_start: int,
+        train_end:   int,
+        val_start:   int,
+        val_end:     int,
+    ) -> tuple[Tensor, Tensor]:
+        """forecast 模式的 fold 评估。
+
+        没有换手率惩罚（不下单就没有换手），OOS 门控从 Sortino 换成验证段 IC：
+        验证段 IC 与训练段反号或近似为零，说明预测力没有延续，重罚。
+        """
+        train_score = self._forecast_objective(
+            factors[:, train_start:train_end],
+            target_ret[:, train_start:train_end],
+        )
+        base_val = self._forecast_objective(
+            factors[:, val_start:val_end],
+            target_ret[:, val_start:val_end],
+        )
+
+        ic_train = self._forecast_ic(
+            factors[:, train_start:train_end], target_ret[:, train_start:train_end]
+        )
+        ic_val = self._forecast_ic(
+            factors[:, val_start:val_end], target_ret[:, val_start:val_end]
+        )
+
+        n_val = (val_end - val_start) * factors.shape[0]
+        floor = self._ic_noise_floor(n_val)
+
+        if abs(ic_val) < floor:
+            mult = 0.5                       # 验证段预测力消失在噪声里
+        elif ic_train * ic_val < 0:
+            mult = 0.1                       # 验证段方向反转：几乎判死
+        else:
+            mult = min(1.2, 1.0 + abs(ic_val))
+        return train_score, base_val * mult
+
     def _reversal_bonus(self, factors: Tensor) -> Tensor:
         """反转奖励：鼓励因子有低/负自相关（均值回归特征）。
 
@@ -500,6 +557,176 @@ class MT5Backtest:
         bonus = 1.0 - 2.0 * deviation
         return torch.clamp(bonus, -1.0, 1.0)
 
+    # ──────────────────────────────────────────────────────────────────────
+    # 纯预测（forecast）模式评分组件
+    #
+    # 对齐约定：target_ret[t] = log(open[t+1+H] / open[t+1])，本身已含执行滞后，
+    # 所以 factor[t] 应与 target_ret[t] **同下标**对齐，与 pnl = position*target_ret
+    # 的口径一致。注意 engine._compute_ic / _ts_ic_stability 用的是
+    # factor[t] vs target_ret[t+1]（错开一根），那是交易模式沿用的旧口径，
+    # 在 IC 只做小权重门控时影响有限；预测模式下 IC 是主目标，必须用正确对齐，
+    # 因此这里另起一套函数，不复用上面两个。
+    # ──────────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _ic_noise_floor(n_samples: int) -> float:
+        """样本量对应的 IC 噪声水平（约 2 sigma）。
+
+        无预测力的因子，其 IC 的标准差约为 1/sqrt(n)。用固定阈值（如 0.01）
+        判断「有没有预测力」会在短区间上把纯噪声也当成有效：400 根 bar 上
+        噪声 IC 的 1 sigma 就有 0.05。阈值必须随样本量收缩。
+        """
+        if n_samples < 4:
+            return 1.0
+        return 2.0 / math.sqrt(n_samples)
+
+    @staticmethod
+    def _pearson(x: Tensor, y: Tensor) -> float:
+        """皮尔逊相关系数，退化输入（样本太少/近似常数）返回 0。"""
+        if x.numel() < 3:
+            return 0.0
+        xm = x - x.mean()
+        ym = y - y.mean()
+        sx = (xm ** 2).mean().sqrt()
+        sy = (ym ** 2).mean().sqrt()
+        if sx.item() < 1e-8 or sy.item() < 1e-8:
+            return 0.0
+        corr = (xm * ym).mean() / (sx * sy + 1e-12)
+        if not math.isfinite(corr.item()):
+            return 0.0
+        return float(max(-1.0, min(1.0, corr.item())))
+
+    @staticmethod
+    def _forecast_ic(factors: Tensor, target_ret: Tensor) -> float:
+        """因子与未来 H 根收益的相关性（各品种取均值）。"""
+        ics = [
+            MT5Backtest._pearson(factors[n], target_ret[n])
+            for n in range(factors.shape[0])
+        ]
+        ics = [v for v in ics if v != 0.0]
+        if not ics:
+            return 0.0
+        return sum(ics) / len(ics)
+
+    @staticmethod
+    def _forecast_ic_stability(
+        factors: Tensor, target_ret: Tensor, n_chunks: int = 5
+    ) -> float:
+        """时间维度上的 IC 稳定性（IR）：把区间切成若干段，段间 IC 均值/标准差。
+
+        必须按**时间**切段而不是按品种切：单只股票训练时按品种切只有一个样本，
+        标准差为 0，稳定性恒等于 ±3，退化成符号函数。段间切分才能识别
+        「前半段有效、后半段失效」这类衰减。
+
+        Returns:
+            float，截断到 [-3, 3]。段数不足时返回 0。
+        """
+        T = factors.shape[1]
+        chunks = min(n_chunks, max(0, T // _FORECAST_MIN_CHUNK_BARS))
+        if chunks < 2:
+            return 0.0
+
+        size = T // chunks
+        ics: list[float] = []
+        for n in range(factors.shape[0]):
+            for c in range(chunks):
+                lo = c * size
+                hi = T if c == chunks - 1 else (c + 1) * size
+                ic = MT5Backtest._pearson(factors[n, lo:hi], target_ret[n, lo:hi])
+                if ic != 0.0:
+                    ics.append(ic)
+
+        if len(ics) < 2:
+            return 0.0
+        mean = sum(ics) / len(ics)
+        std = (sum((v - mean) ** 2 for v in ics) / len(ics)) ** 0.5
+        return float(max(-3.0, min(3.0, mean / (std + 1e-6))))
+
+    @staticmethod
+    def _hit_rate(
+        factors: Tensor, target_ret: Tensor
+    ) -> tuple[float, float, int]:
+        """方向命中率（平衡口径）与基线。
+
+        预测方向取「因子值是否高于本区间中位数」而非 factor > 0：因子经
+        StackVM 滚动归一化后零点没有绝对含义，中位数切分还能保证看涨/看跌
+        各占一半。
+
+        命中率用**平衡准确率**——涨样本上的命中率与跌样本上的命中率各取一半，
+        而不是笼统的整体命中率。原因是涨跌样本天然不平衡：H=5 时约六成窗口
+        是跌的，「永远猜跌」整体命中率就有 58%，任何真因子都难以逾越，
+        命中率项会退化成一个恒定负分。平衡口径下任何常数预测都恰好 0.5，
+        所以基线固定是 0.5，与样本涨跌比无关。
+
+        Returns:
+            (平衡准确率, 基线 0.5, 样本数)，样本不足时返回 (0, 0, 0)。
+        """
+        accs: list[float] = []
+        total = 0
+        for n in range(factors.shape[0]):
+            f = factors[n]
+            r = target_ret[n]
+            if f.numel() < _FORECAST_MIN_CHUNK_BARS:
+                continue
+            pred_up = f > f.median()
+            actual_up = r > 0
+            n_up = int(actual_up.sum().item())
+            n_dn = int(actual_up.numel() - n_up)
+            if n_up == 0 or n_dn == 0:
+                continue
+            tpr = (pred_up & actual_up).sum().item() / n_up
+            tnr = ((~pred_up) & (~actual_up)).sum().item() / n_dn
+            accs.append(0.5 * (tpr + tnr))
+            total += int(f.numel())
+
+        if not accs:
+            return 0.0, 0.0, 0
+        return sum(accs) / len(accs), 0.5, total
+
+    @staticmethod
+    def _forecast_consistency(factors: Tensor, target_ret: Tensor) -> float:
+        """前后半段一致性：两段 IC 同号且都不平凡才给正分，反号重罚。
+
+        与 _half_consistency_bonus 同思路，但判据是 IC 而非 pnl。
+        """
+        T = factors.shape[1]
+        if T < 2 * _FORECAST_MIN_CHUNK_BARS:
+            return 0.0
+        half = T // 2
+        ic1 = MT5Backtest._forecast_ic(factors[:, :half], target_ret[:, :half])
+        ic2 = MT5Backtest._forecast_ic(factors[:, half:], target_ret[:, half:])
+        floor = MT5Backtest._ic_noise_floor(half * factors.shape[0])
+
+        if abs(ic1) < floor or abs(ic2) < floor:
+            return 0.0                      # 至少有一段落在噪声里，不算一致
+        if ic1 * ic2 < 0:
+            return -1.0                     # 两段都显著但方向相反：预测力翻转
+        return 0.5
+
+    @staticmethod
+    def _forecast_objective(factors: Tensor, target_ret: Tensor) -> Tensor:
+        """纯预测评分：只看「未来 H 根更可能涨还是跌」预测得准不准。
+
+        刻意不含年化收益、Sortino、Calmar、换手率、成本等交易产物——那些是
+        「按信号下单后」的结果，预测任务里没有下单这一步，纳入只会让搜索
+        偏向恰好在历史行情下赚钱的因子。
+        """
+        ic = MT5Backtest._forecast_ic(factors, target_ret)
+        ic_stab = MT5Backtest._forecast_ic_stability(factors, target_ret)
+        hit, base, _ = MT5Backtest._hit_rate(factors, target_ret)
+        consist = MT5Backtest._forecast_consistency(factors, target_ret)
+
+        ic_score = max(-3.0, min(3.0, ic * _FORECAST_IC_SCALE))
+        hit_score = max(-3.0, min(3.0, (hit - base) * _FORECAST_HIT_SCALE))
+
+        score = (
+            0.35 * ic_score        # 因子与未来收益的相关性
+            + 0.25 * ic_stab       # 分段 IC 的稳定性（防止只在某段有效）
+            + 0.25 * hit_score     # 方向命中率超出「永远猜多数类」的部分
+            + 0.15 * consist       # 前后半段方向一致
+        )
+        return torch.tensor(score, dtype=torch.float32, device=factors.device)
+
     def _multi_objective(
         self,
         factors:    Tensor,
@@ -517,7 +744,11 @@ class MT5Backtest:
         N=1 单品种模式权重略有不同（无 symbol_consistency/cost_stress）。
 
         2026-07-08: 新增 forex 模式 — 偏向均值回归策略。
+        2026-08-10: 新增 forecast 模式 — 纯预测，完全绕开下方所有交易类指标。
         """
+        if ModelConfig.REWARD_MODE == "forecast":
+            return self._forecast_objective(factors, target_ret)
+
         N = pnl.shape[0]
 
         # ── 绝对收益（年化 log return）──────────────────────────────────
@@ -636,6 +867,17 @@ class MT5Backtest:
         target_ret: Tensor,
     ) -> tuple[Tensor, float]:
         """评估一组 Alpha 因子（含 OOS 80/20 门控）。"""
+        if ModelConfig.REWARD_MODE == "forecast":
+            T = factors.shape[1]
+            split = int(math.floor(T * 0.8))
+            # 只取 val_score：它已经含了 OOS 门控，与交易模式下 score 的语义一致。
+            _, score = self._evaluate_fold_forecast(
+                factors, target_ret, 0, split, split, T
+            )
+            # 第二个返回值在交易模式下是 OOS 平均盈亏，预测模式换成验证段 IC，
+            # 调用方只用于日志展示。
+            return score, self._forecast_ic(factors[:, split:], target_ret[:, split:])
+
         position = compute_target_positions_stateless(factors)
 
         prev_pos = torch.roll(position, 1, dims=1)

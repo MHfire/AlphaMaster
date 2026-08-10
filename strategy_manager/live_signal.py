@@ -1,7 +1,12 @@
-"""实时信号计算：因子公式 + 实时 K 线 → 方向 + 强度。
+"""实时信号计算：因子公式 + 实时 K 线 → 涨跌方向 + 上涨概率。
 
-与回测走完全相同的计算链（compute_features → StackVM → tanh → 阈值），
-保证实时信号与回测/训练目标一致。信号取最后一根已收盘 bar。
+与训练走完全相同的计算链（compute_features → StackVM → 因子值），保证实时口径
+与训练/体检一致。信号取最后一根已收盘 bar。
+
+因子值本身没有单位，要变成「未来 H 根 bar 上涨的概率」必须查训练时用验证段样本
+建好的校准表（strategy JSON 的 calibration 字段）：因子值落进哪一档，就报该档历史
+上涨频率，并附上该档的样本数供判断可信度。没有校准表时退回 tanh 仓位口径——那只是
+把因子压到 [-1, 1]，数值范围碰巧像概率但不含任何频率含义，所以此时 prob_up 为 None。
 """
 from __future__ import annotations
 
@@ -11,7 +16,11 @@ from typing import Any
 import torch
 
 from model_core.features import MT5FeatureEngineer
+from model_core.forecast_eval import MIN_BIN_SAMPLES, lookup_prob_up
 from model_core.vm import StackVM
+
+# 档内样本低于此数时，概率标记为不可靠（前端应弱化展示）
+MIN_PROB_SAMPLES = MIN_BIN_SAMPLES
 
 # 默认无信号阈值（与 signal.MIN_TRADE_EXPOSURE 一致）；实际值在调用时从 Config 读取
 _DEFAULT_MIN_EXPOSURE = 0.05
@@ -68,6 +77,7 @@ def evaluate_signal(
     require_closed: bool = True,
     server_time: int | None = None,
     bar_seconds: int = 3600,
+    calibration: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """在实时 K 线上计算因子信号。
 
@@ -79,9 +89,11 @@ def evaluate_signal(
         server_time:   当前服务器 Unix 秒。若提供且 require_closed=True，
                        会校验 raw_dict["time"][0,-1] < server_time - bar_seconds*0.5。
         bar_seconds:   一个 bar 的秒数（H1=3600），用于收盘校验。
+        calibration:   策略 JSON 里的概率校准表；给了就按它输出 prob_up。
 
     Returns:
-        dict：state / direction / strength / factor_value / position / bars_used / message
+        dict：state / direction / prob_up / prob_samples / prob_reliable / horizon /
+        strength / position / factor_value / bars_used / message
     """
     close = raw_dict.get("close")
     if close is None or close.ndim != 2:
@@ -135,20 +147,37 @@ def evaluate_signal(
     if not math.isfinite(factor_last):
         return {"state": "error", "bars_used": n_bars, "message": "因子值非有限"}
 
-    position = math.tanh(factor_last)          # 连续仓位 [-1, 1]
-    strength = abs(position)                    # 信号强度 [0, 1]
+    position = math.tanh(factor_last)          # 连续仓位 [-1, 1]，保留给旧前端
     thr = _min_trade_exposure()
 
-    if position >= thr:
-        direction = DIR_LONG
-    elif position <= -thr:
-        direction = DIR_SHORT
+    prob_up, prob_samples = lookup_prob_up(calibration or {}, factor_last)
+    if prob_up is not None:
+        # 概率口径：方向由 prob_up 与 0.5 的偏离决定，强度是偏离 0.5 的幅度翻倍，
+        # 这样 prob=0.5 → 0，prob=1.0 或 0.0 → 1，与旧的 strength 量纲一致。
+        edge = prob_up - 0.5
+        strength = min(1.0, abs(edge) * 2.0)
+        if strength < thr:
+            direction = DIR_FLAT
+        else:
+            direction = DIR_LONG if edge > 0 else DIR_SHORT
     else:
-        direction = DIR_FLAT
+        # 无校准表：只能给仓位口径，不谎称是概率
+        strength = abs(position)
+        if position >= thr:
+            direction = DIR_LONG
+        elif position <= -thr:
+            direction = DIR_SHORT
+        else:
+            direction = DIR_FLAT
 
     return {
         "state": "ok",
         "direction": direction,
+        "prob_up": round(prob_up, 4) if prob_up is not None else None,
+        "prob_samples": prob_samples,
+        # 档内样本太少时那个概率可能只是「3 次里中了 2 次」，不该当真
+        "prob_reliable": prob_up is not None and prob_samples >= MIN_PROB_SAMPLES,
+        "horizon": int((calibration or {}).get("horizon") or 0) or None,
         "strength": round(strength, 4),
         "position": round(position, 4),
         "factor_value": round(factor_last, 6),
