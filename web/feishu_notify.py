@@ -59,11 +59,17 @@ def confidence_cn(
     strength: float | None,
     direction: str | None,
     horizon: int | None = None,
+    move_rate: float | None = None,
+    conditional: bool = False,
 ) -> str:
     """把握程度的一句话描述，有概率就报概率，没有才退回强度白话。
 
     概率是「历史上因子值落在同一档的样本里，后来涨了的比例」，附样本数是因为
     30 次里涨 20 次和 400 次里涨 260 次说服力差得远，只报百分比会误导。
+
+    启用有效波动中性带的策略（conditional=True），这个概率是**条件概率**——只在
+    未来确实走出足够振幅的样本里统计，所以必须连带报出该档走得动的比例，
+    否则「上涨 60%」会被当成可以下手，而实际上可能十次有七次原地不动。
     """
     if prob_up is None:
         return strength_cn(strength, direction)
@@ -72,6 +78,9 @@ def confidence_cn(
     tail = f"，历史同类样本 {n} 次" if n else ""
     if n and n < _MIN_RELIABLE_SAMPLES:
         tail += "（样本偏少，仅供参考）"
+    if conditional and move_rate is not None:
+        return (f"{span}走出有效波动时上涨概率 {prob_up:.0%}"
+                f"，该档走得动的比例 {move_rate:.0%}{tail}")
     return f"{span}上涨概率 {prob_up:.0%}{tail}"
 
 
@@ -151,6 +160,8 @@ def notify_direction_flip(
     prob_up: float | None = None,
     prob_samples: int | None = None,
     horizon: int | None = None,
+    move_rate: float | None = None,
+    conditional: bool = False,
 ) -> tuple[bool, str]:
     """信号方向发生转折时推送提醒。"""
     settings = load_settings()
@@ -161,7 +172,10 @@ def notify_direction_flip(
 
     prev_cn = direction_cn(prev_direction)
     new_cn = direction_cn(new_direction)
-    grasp = confidence_cn(prob_up, prob_samples, strength, new_direction, horizon)
+    grasp = confidence_cn(
+        prob_up, prob_samples, strength, new_direction, horizon,
+        move_rate, conditional,
+    )
     factor_s = f"{factor_value:+.4f}" if factor_value is not None else "—"
 
     text = (

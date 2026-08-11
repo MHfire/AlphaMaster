@@ -1465,7 +1465,8 @@ function renderForecastSummary(report) {
     { label: "超出瞎猜", raw: edge, fmt: "pct", cls: edge >= 0 ? "pos" : "neg" },
     { label: "IC", raw: Number(d.ic), fmt: "ic", cls: "accent", spark: decaySpark },
     { label: "分层单调性", raw: mono, fmt: "ratio", cls: "accent", spark: decileSpark },
-    { label: "验证样本", raw: Number(hit.n_samples), fmt: "int", cls: "" },
+    { label: "有效样本", raw: Number(hit.n_samples), fmt: "int", cls: "" },
+    { label: "有效波动占比", raw: numOrNaN(hit.move_rate), fmt: "pctPlain", cls: "" },
     { label: "p 值", raw: Number(hit.p_value), fmt: "pval", cls: sig15 ? "pos" : "neg" },
   ];
 
@@ -1520,10 +1521,13 @@ function renderForecastTable(symbols) {
       const ic = Number(d.ic);
       const mono = numOrNaN(d.deciles?.monotonicity);
       const p = Number(hit.p_value);
+      const mr = numOrNaN(hit.move_rate);
       return `
       <tr>
         <td class="sym-cell">${sym}</td>
-        <td>${Number(hit.n_samples).toLocaleString()}</td>
+        <td>${Number(hit.n_samples).toLocaleString()}${
+          Number.isFinite(mr) && mr < 1 ? ` <span class="dim">(${(mr * 100).toFixed(0)}%)</span>` : ""
+        }</td>
         <td class="${edge >= 0 ? "pos" : "neg"}">${(Number(hit.balanced) * 100).toFixed(2)}%</td>
         <td class="${edge >= 0 ? "pos" : "neg"}">${fmtPct(edge)}</td>
         <td class="${ic >= 0 ? "pos" : "neg"}">${ic.toFixed(4)}</td>
@@ -1612,6 +1616,53 @@ function renderForecastStats(name, d) {
       })
       .join("");
   runCountUp(el);
+}
+
+/**
+ * 波动分组表：低/中/高 ATR 三段各自的命中率与 IC。
+ *
+ * 大盘蓝筹与震荡区间难预测，具体就体现在低波动那一行——它的「有效波动」比例
+ * 会明显偏低，平衡命中也更贴近 50%。这张表是判断「要不要在静盘时段停手」的依据。
+ */
+function renderVolRegimeTable(rows) {
+  const block = $("btVolRegimeBlock");
+  const el = $("btVolRegimeTable");
+  if (!block || !el) return;
+  if (!rows || !rows.length) {
+    block.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  block.hidden = false;
+  const cell = (v, fmt) => (Number.isFinite(numOrNaN(v)) ? fmt(Number(v)) : "—");
+  el.innerHTML = `
+    <table class="mini-table">
+      <thead>
+        <tr><th>波动水平</th><th>样本</th><th>有效波动</th><th>平衡命中</th><th>实际上涨</th><th>IC</th></tr>
+      </thead>
+      <tbody>
+        ${rows
+          .map((g) => {
+            const bal = numOrNaN(g.balanced);
+            const ic = numOrNaN(g.ic);
+            return `<tr>
+              <td>${escHtml(g.vol_regime)}</td>
+              <td>${Number(g.n || 0).toLocaleString()}</td>
+              <td>${cell(g.move_rate, (v) => (v * 100).toFixed(0) + "%")}</td>
+              <td class="${Number.isFinite(bal) ? (bal >= 0.5 ? "pos" : "neg") : ""}">${cell(
+                g.balanced,
+                (v) => (v * 100).toFixed(2) + "%"
+              )}</td>
+              <td>${cell(g.up_rate, (v) => (v * 100).toFixed(1) + "%")}</td>
+              <td class="${Number.isFinite(ic) ? (ic >= 0 ? "pos" : "neg") : ""}">${cell(
+                g.ic,
+                (v) => v.toFixed(4)
+              )}</td>
+            </tr>`;
+          })
+          .join("")}
+      </tbody>
+    </table>`;
 }
 
 // 分层柱状图：十档未来平均收益，涨绿跌红，阶梯向上说明因子可靠
@@ -1791,9 +1842,14 @@ function renderForecastCharts(report) {
   buildDecileChart(bins);
   buildIcDecayChart(d.ic_decay || []);
   buildCalibrationChart(d.calibration || {});
+  renderVolRegimeTable(d.vol_regimes || []);
 
   if ($("btChartsHint")) {
-    $("btChartsHint").textContent = `${focus} · 仅验证段 ${d.n_samples} 个样本 · 悬停查看数值`;
+    const nMove = numOrNaN(d.hit?.n_samples);
+    const detail = Number.isFinite(nMove) && nMove < d.n_samples
+      ? `仅验证段 ${d.n_samples} 根，其中走出有效波动 ${nMove} 个样本`
+      : `仅验证段 ${d.n_samples} 个样本`;
+    $("btChartsHint").textContent = `${focus} · ${detail} · 悬停查看数值`;
   }
 }
 
@@ -1887,6 +1943,10 @@ function rtSizePlain(strength, direction) {
  * 有校准表就报上涨概率与该档历史样本数——概率是「历史上因子值落在同一档的样本里
  * 后来涨了的比例」，样本数决定这个比例可不可信，30 次里涨 20 次和 400 次里涨 260 次
  * 说服力差得远，只报百分比会误导。没有校准表则退回强度白话，并明说不是概率。
+ *
+ * 启用有效波动中性带的策略（conditional=true），上涨概率是**条件概率**：只在未来
+ * 确实走出足够振幅的样本里统计。所以必须同时报「有效波动」比例，否则「上涨 60%」
+ * 会被读成可以下手，而实际上这一档可能十次有七次原地不动。
  */
 function rtConfidence(w) {
   if (w.state !== "ok") return { head: "—", sub: "" };
@@ -1899,9 +1959,26 @@ function rtConfidence(w) {
   const pct = (Number(w.prob_up) * 100).toFixed(0) + "%";
   const n = Number(w.prob_samples) || 0;
   const span = w.horizon ? `未来 ${w.horizon} 根` : "未来";
-  let sub = n ? `${span} · 历史样本 ${n.toLocaleString()} 次` : span;
-  if (n && !w.prob_reliable) sub += "（偏少）";
-  return { head: `上涨 ${pct}`, sub, weak: n > 0 && !w.prob_reliable };
+  const rate = w.move_rate == null ? null : Number(w.move_rate);
+
+  const parts = [span];
+  if (w.conditional && rate != null) {
+    parts.push(`有效波动 ${(rate * 100).toFixed(0)}%`);
+  }
+  if (n) parts.push(`历史样本 ${n.toLocaleString()} 次${w.prob_reliable ? "" : "（偏少）"}`);
+
+  const tip = w.conditional
+    ? `上涨 ${pct} 是「未来 ${w.horizon || "H"} 根确实走出有效波动时」的概率；` +
+      `该档历史上只有 ${rate == null ? "—" : (rate * 100).toFixed(0) + "%"} 的时候走得动。` +
+      `两者要一起看：概率再高，走不动也做不了。`
+    : "上涨概率 = 历史上因子值落在同一档的样本里，后来涨了的比例。";
+
+  return {
+    head: `上涨 ${pct}`,
+    sub: parts.join(" · "),
+    tip,
+    weak: n > 0 && !w.prob_reliable,
+  };
 }
 
 function escHtml(s) {
@@ -2503,10 +2580,10 @@ function renderRealtimeGrid(watches) {
         w.message === RT_TV_BLOCKED_CODE || w.tv_blocked
           ? "无法连接 TradingView：请开启全局 VPN（TUN）或使用云服务器"
           : w.message;
-      const msg =
-        w.state !== "ok" && displayMsg
-          ? `<div class="rt-msg">${escHtml(displayMsg)}</div>`
-          : "";
+      // state === "ok" 时也要显示 message：低波动闸门强制观望的原因就在这里
+      const msg = displayMsg
+        ? `<div class="rt-msg">${escHtml(displayMsg)}</div>`
+        : "";
       return `
     <div class="rt-card ${dirCls}" data-id="${escHtml(w.id)}">
       <button class="rt-remove" data-remove="${escHtml(w.id)}" title="移除监控">×</button>
@@ -2522,7 +2599,7 @@ function renderRealtimeGrid(watches) {
           <div class="rt-dir ${dirCls}">${dirLabel}</div>
         </div>
       </div>
-      ${conf.sub ? `<div class="rt-samples${conf.weak ? " rt-weak" : ""}">${escHtml(conf.sub)}</div>` : ""}
+      ${conf.sub ? `<div class="rt-samples${conf.weak ? " rt-weak" : ""}"${conf.tip ? ` title="${escHtml(conf.tip)}"` : ""}>${escHtml(conf.sub)}</div>` : ""}
       <div class="rt-meta">
         <span class="rt-meta-item">因子 <b>${factorText}</b></span>
         <span class="rt-meta-item">${escHtml(w.strategy_name)}</span>

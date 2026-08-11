@@ -365,10 +365,11 @@ def run_forecast(vm, feat, raw_dict, syms, symbol_formulas, output_dir: str):
     print(f"{'='*62}")
     print("  预测体检报告")
     print(f"{'='*62}")
-    head = (f"{'品种':12s} {'样本':>7} {'平衡命中':>9} {'超额':>8} "
+    dz = float(report.get("deadzone_atr") or 0.0)
+    head = (f"{'品种':12s} {'有效样本':>9} {'有效波动':>9} {'平衡命中':>9} {'超额':>8} "
             f"{'涨命中':>8} {'跌命中':>8} {'IC':>8} {'单调性':>8} {'p值':>9}")
     print(f"  {head}")
-    print(f"  {'─'*84}")
+    print(f"  {'─'*100}")
     for sym in used_syms:
         s = report["symbols"][sym]
         hit = s.get("hit") or {}
@@ -378,7 +379,8 @@ def run_forecast(vm, feat, raw_dict, syms, symbol_formulas, output_dir: str):
         mono = s["deciles"].get("monotonicity")
         mono_s = f"{mono:+8.3f}" if mono is not None else f"{'—':>8}"
         print(f"  {sym:12s} "
-              f"{hit['n_samples']:7d} "
+              f"{hit['n_samples']:9d} "
+              f"{hit.get('move_rate', 1.0):9.1%} "
               f"{hit['balanced']:9.2%} "
               f"{hit['edge']:+8.2%} "
               f"{hit['hit_on_up']:8.2%} "
@@ -388,6 +390,16 @@ def run_forecast(vm, feat, raw_dict, syms, symbol_formulas, output_dir: str):
               f"{hit['p_value']:9.4f}")
 
     print(f"\n  说明：")
+    if dz > 0:
+        print(f"    有效波动 = 未来 {H} 根振幅超过 {dz}×ATR×√{H} 的样本占比。"
+              f"不足这个幅度的")
+        print(f"               窗口涨跌本就是掷硬币（低价股一个最小价位就占零点几"
+              f"个百分点），")
+        print(f"               既不算涨也不算跌，下面所有指标都不统计它们。")
+        print(f"    有效样本 = 过滤后参与统计的样本数，不是验证段总长度。")
+    else:
+        print(f"    有效波动中性带未启用（FORECAST_DEADZONE_ATR=0），"
+              f"全部样本参与统计。")
     print(f"    平衡命中 = 涨样本命中率与跌样本命中率的均值，基线固定 50%。")
     print(f"               不用整体命中率是因为涨跌样本不平衡——"
           f"H={H} 下多数窗口是跌的，")
@@ -419,15 +431,23 @@ def run_forecast(vm, feat, raw_dict, syms, symbol_formulas, output_dir: str):
         print(f"  【{sym}】分层测试（因子值从低到高）：")
         for b in s["deciles"]["bins"]:
             print(f"    第{b['bin']:>2d}档  样本 {b['n']:>6d}  "
+                  f"有效波动 {b.get('move_rate', 1.0):>5.1%}  "
                   f"平均收益 {b['mean_ret']:+.5f}  上涨占比 {b['up_rate']:.1%}")
-        print(f"  【{sym}】行情状态分组：")
-        for g in s["regimes"]:
-            if g["balanced"] is None:
-                print(f"    {g['regime']}  样本 {g['n']} 不足，跳过")
-            else:
-                print(f"    {g['regime']}  样本 {g['n']:>6d}  "
-                      f"平衡命中 {g['balanced']:.2%}  "
-                      f"实际上涨占比 {g['up_rate']:.1%}  IC={g['ic']:+.4f}")
+        for title, key, rows in (
+            ("行情状态分组", "regime", s.get("regimes") or []),
+            ("波动水平分组", "vol_regime", s.get("vol_regimes") or []),
+        ):
+            if not rows:
+                continue
+            print(f"  【{sym}】{title}：")
+            for g in rows:
+                if g["balanced"] is None:
+                    print(f"    {g[key]}  样本 {g['n']} 不足，跳过")
+                else:
+                    print(f"    {g[key]}  样本 {g['n']:>6d}  "
+                          f"有效波动 {g.get('move_rate') or 0:>5.1%}  "
+                          f"平衡命中 {g['balanced']:.2%}  "
+                          f"实际上涨占比 {g['up_rate']:.1%}  IC={g['ic']:+.4f}")
         print()
 
     Path(output_dir).mkdir(parents=True, exist_ok=True)

@@ -29,6 +29,22 @@ def target_horizon() -> int:
         return 1
 
 
+def deadzone_params() -> tuple[float, int]:
+    """读取有效波动中性带参数 (ATR 倍数, ATR 窗口)。
+
+    与 target_horizon() 同样延迟导入 + 兜底：model_core 不可用时返回倍数 0，
+    即不启用中性带，data_pipeline 仍可独立工作。
+    """
+    try:
+        from model_core.config import ModelConfig
+        return (
+            max(0.0, float(ModelConfig.FORECAST_DEADZONE_ATR)),
+            max(2, int(ModelConfig.FORECAST_ATR_WINDOW)),
+        )
+    except Exception:  # noqa: BLE001
+        return 0.0, 14
+
+
 class MT5DataManager:
     """多品种数据管理器。
 
@@ -51,6 +67,7 @@ class MT5DataManager:
         self._symbols: list[str] = []          # 有效品种列表（>= MIN_BARS）
         self._raw_dict: dict | None = None     # {field: Tensor[N, T]}
         self._target_ret: torch.Tensor | None = None  # [N, T]
+        self._target_mask: torch.Tensor | None = None  # [N, T] bool，有效波动
 
     # ──────────────────────────────────────────────────────────────────────
     # 公开方法
@@ -101,14 +118,20 @@ class MT5DataManager:
         # ── 步骤 3：构建 raw_dict ─────────────────────────────────────
         self._raw_dict = self._build_raw_dict(aligned)
 
-        # ── 步骤 4：计算 target_ret ───────────────────────────────────
+        # ── 步骤 4：计算 target_ret 与有效波动掩码 ─────────────────────
+        horizon = target_horizon()
         self._target_ret = self._compute_target_ret(
-            self._raw_dict["open"], horizon=target_horizon()
+            self._raw_dict["open"], horizon=horizon
+        )
+        self._target_mask = self._compute_move_mask(
+            self._raw_dict, self._target_ret, horizon=horizon
         )
 
+        keep = float(self._target_mask.float().mean().item())
         logger.info(
             f"Data loaded. raw_dict shape: N={len(self._symbols)}, "
-            f"T={self._raw_dict['open'].shape[1]}"
+            f"T={self._raw_dict['open'].shape[1]}, "
+            f"有效波动样本 {keep * 100:.1f}%"
         )
 
     def reload(self) -> None:
@@ -117,6 +140,7 @@ class MT5DataManager:
         self._symbols = []
         self._raw_dict = None
         self._target_ret = None
+        self._target_mask = None
         self.load()
 
     # ──────────────────────────────────────────────────────────────────────
@@ -179,6 +203,20 @@ class MT5DataManager:
         """
         self._ensure_loaded()
         return self._target_ret  # type: ignore[return-value]
+
+    @property
+    def target_mask(self) -> torch.Tensor:
+        """有效波动掩码，形状 [N, T]（bool）。
+
+        True 表示该样本未来 H 根确实走出了超过 k×ATR%×sqrt(H) 的振幅，方向才
+        有意义；False 的样本既不算涨也不算跌，在 forecast 评分与概率校准中被排除。
+        中性带关闭（FORECAST_DEADZONE_ATR <= 0）时恒为 True。
+
+        Raises:
+            RuntimeError: 未调用 load() 时访问此属性。
+        """
+        self._ensure_loaded()
+        return self._target_mask  # type: ignore[return-value]
 
     @property
     def bar_time(self) -> torch.Tensor:
@@ -358,3 +396,69 @@ class MT5DataManager:
         # 最后 H+1 个时间步已在初始化时设为 0（torch.zeros）
 
         return target
+
+    @staticmethod
+    def _compute_move_mask(
+        raw_dict:   dict,
+        target_ret: torch.Tensor,
+        horizon:    int = 1,
+        k:          float | None = None,
+        window:     int | None = None,
+    ) -> torch.Tensor:
+        """标记哪些样本「真的走出了有效波动」，返回 [N, T] 的 bool 张量。
+
+        mask[n, t] = |target_ret[n, t]| > k * ATR%[n, t] * sqrt(H)
+
+        为什么需要它：「未来 H 根是涨是跌」在振幅接近零时根本没有答案。600028
+        原始股价 4.70 元，一个最小价位就占 0.213%，M15 未来 5 根收益中位数只有
+        1.7 个价位，16.1% 的样本收益恰好为 0。而 `r > 0` 把「没动」一律判成
+        「跌」，实测把上涨占比压到 41.7%，概率校准表每档的 prob_up 随之整体偏低。
+        套上中性带后上涨占比回到 50.4%，失衡完全消失。
+
+        阈值随 ATR 走而非取固定 bp：同一个 bp 阈值对高价股形同虚设、对低价股又
+        会把大半样本剔光。sqrt(H) 是随机游走下累计振幅相对单根 bar 的标度。
+
+        ATR 只用**过去** window 根（_atr 内部为左侧补零的因果滚动），阈值本身不含
+        未来信息；但掩码要拿未来收益去比，所以被它筛出的 prob_up 是条件概率
+        ——「在确实会动的前提下涨的概率」，展示时必须与 move_rate 一起给出。
+
+        Args:
+            raw_dict:   含 "close"/"high"/"low" 的 [N, T] 张量字典。
+            target_ret: 与之对齐的 [N, T] 目标收益。
+            horizon:    预测跨度（bar 数），>= 1。
+            k:          ATR 倍数，None 时取 ModelConfig.FORECAST_DEADZONE_ATR；
+                        <= 0 表示关闭中性带，此时返回全 True（退回旧口径）。
+            window:     ATR 窗口，None 时取 ModelConfig.FORECAST_ATR_WINDOW。
+
+        Returns:
+            形状 [N, T] 的 bool 张量。
+        """
+        import math
+
+        cfg_k, cfg_w = deadzone_params()
+        k = cfg_k if k is None else max(0.0, float(k))
+        w = cfg_w if window is None else max(2, int(window))
+        h = max(1, int(horizon))
+
+        if k <= 0.0:
+            return torch.ones_like(target_ret, dtype=torch.bool)
+
+        from model_core.features import MT5FeatureEngineer
+
+        close = raw_dict["close"].float()
+        high  = raw_dict["high"].float()
+        low   = raw_dict["low"].float()
+
+        atr_pct = MT5FeatureEngineer._atr(close, high, low, w=w) / close.clamp(min=1e-9)
+        thr = k * atr_pct * math.sqrt(h)
+
+        mask = target_ret.abs() > thr
+
+        # 前 w 根的 ATR 是左侧补零算出来的，被严重低估，阈值近乎为零会把噪声
+        # 全放进来。这段窗口内 ATR 未定义，一律不计入。
+        mask[:, :min(w, mask.shape[1])] = False
+
+        # 末尾 H+1 根是 target_ret 的补零边界，不是真实答案；|0| > thr 为假，
+        # 已被自然排除，此处不再重复处理。
+
+        return mask

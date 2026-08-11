@@ -147,6 +147,10 @@ class WatchTask:
     prob_up: float | None = None
     prob_samples: int | None = None
     prob_reliable: bool = False
+    # 该档历史上真的走出有效波动的比例；conditional 标记 prob_up 是否为
+    # 「有效波动条件下」的概率（取决于策略训练时有没有开中性带）
+    move_rate: float | None = None
+    conditional: bool = False
     horizon: int | None = None
     strength: float | None = None
     position: float | None = None
@@ -177,6 +181,8 @@ class WatchTask:
             "prob_up": self.prob_up,
             "prob_samples": self.prob_samples,
             "prob_reliable": self.prob_reliable,
+            "move_rate": self.move_rate,
+            "conditional": self.conditional,
             "horizon": self.horizon,
             "has_calibration": self.calibration is not None,
             "strength": self.strength,
@@ -409,6 +415,8 @@ class RealtimeManager:
                 task.prob_up = result.get("prob_up")
                 task.prob_samples = result.get("prob_samples")
                 task.prob_reliable = bool(result.get("prob_reliable"))
+                task.move_rate = result.get("move_rate")
+                task.conditional = bool(result.get("conditional"))
                 task.horizon = result.get("horizon")
                 task.strength = result["strength"]
                 task.position = result["position"]
@@ -434,6 +442,8 @@ class RealtimeManager:
                             prob_up=task.prob_up,
                             prob_samples=task.prob_samples,
                             horizon=task.horizon,
+                            move_rate=task.move_rate,
+                            conditional=task.conditional,
                         )
                     except Exception:
                         pass

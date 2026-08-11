@@ -350,11 +350,14 @@ class AlphaEngine:
         folds: list[dict],
         use_wf: bool,
         factor_pool_snapshot: list,
+        t_mask: torch.Tensor | None = None,
     ) -> dict:
         """评估单条公式（线程安全，可被多个 worker 并发调用）。
 
         所有共享对象（self.vm, self.bt）在评估路径上都是只读的；
         factor_pool 通过 snapshot 传入只读快照。
+
+        t_mask 为 forecast 模式的有效波动掩码，与 t_ret 同形状；None 表示不启用。
         """
         try:
             with torch.no_grad():
@@ -375,16 +378,21 @@ class AlphaEngine:
                             res, t_ret,
                             fold["train_start"], fold["train_end"],
                             fold["val_start"],   fold["val_end"],
+                            t_mask,
                         )
                         ic_m, _ = AlphaEngine._ic_pair(
                             res[:, fold["train_start"]:fold["train_end"]],
                             t_ret[:, fold["train_start"]:fold["train_end"]],
+                            None if t_mask is None
+                            else t_mask[:, fold["train_start"]:fold["train_end"]],
                         )
                         tr_adj = AlphaEngine._maybe_ic_gate(tr_sc, ic_m)
                         fold_tr.append(ModelConfig.REWARD_ALPHA * tr_adj)
                         ic_v, _ = AlphaEngine._ic_pair(
                             res[:, fold["val_start"]:fold["val_end"]],
                             t_ret[:, fold["val_start"]:fold["val_end"]],
+                            None if t_mask is None
+                            else t_mask[:, fold["val_start"]:fold["val_end"]],
                         )
                         vl_adj = AlphaEngine._maybe_ic_gate(vl_sc, ic_v)
                         fold_vl.append(vl_adj)
@@ -395,23 +403,24 @@ class AlphaEngine:
                 else:
                     T_total = res.shape[1]
                     split_pt = max(int(T_total * 0.8), T_total - 100)
-                    train_score, _ = self.bt.evaluate(res, {}, t_ret)
-                    ic_m0, _ = AlphaEngine._ic_pair(res, t_ret)
+                    train_score, _ = self.bt.evaluate(res, {}, t_ret, t_mask)
+                    ic_m0, _ = AlphaEngine._ic_pair(res, t_ret, t_mask)
                     train_score = AlphaEngine._maybe_ic_gate(
                         ModelConfig.REWARD_ALPHA * train_score, ic_m0
                     )
                     if split_pt < T_total - 1:
                         vl_sc, _ = self.bt.evaluate_fold(
-                            res, t_ret, 0, split_pt, split_pt, T_total,
+                            res, t_ret, 0, split_pt, split_pt, T_total, t_mask,
                         )
                         ic_v0, _ = AlphaEngine._ic_pair(
                             res[:, split_pt:], t_ret[:, split_pt:],
+                            None if t_mask is None else t_mask[:, split_pt:],
                         )
                         val_score = AlphaEngine._maybe_ic_gate(vl_sc, ic_v0)
                     else:
                         val_score = train_score
                     ic_i = ic_m0.item()
-                ic_full, ic_stab_full = AlphaEngine._ic_pair(res, t_ret)
+                ic_full, ic_stab_full = AlphaEngine._ic_pair(res, t_ret, t_mask)
 
             # 惩罚（纯函数，线程安全）
             reward = train_score
@@ -479,8 +488,23 @@ class AlphaEngine:
             return False, detail, "因子区分度不足跳过"
         return True, detail, ""
 
+    def _move_mask(self, t_ret: torch.Tensor) -> torch.Tensor | None:
+        """取数据管理器上的有效波动掩码，仅 forecast 模式使用。
+
+        交易模式返回 None：那里的目标是盈亏，小幅波动照样贡献真实损益，剔除
+        反而失真。数据管理器没有 target_mask 属性时（旧的或测试用的假管理器）
+        同样返回 None，退回未引入中性带前的行为。
+        """
+        if ModelConfig.REWARD_MODE != "forecast":
+            return None
+        mask = getattr(self.data_manager, "target_mask", None)
+        if mask is None or tuple(mask.shape) != tuple(t_ret.shape):
+            return None
+        return mask.to(t_ret.device)
+
     @staticmethod
-    def _ic_pair(factor: torch.Tensor, target_ret: torch.Tensor
+    def _ic_pair(factor: torch.Tensor, target_ret: torch.Tensor,
+                 mask: torch.Tensor | None = None
                  ) -> tuple[torch.Tensor, torch.Tensor]:
         """按当前奖励模式取 (IC均值, IC稳定性)。
 
@@ -493,10 +517,13 @@ class AlphaEngine:
             from .backtest import MT5Backtest
             dev = factor.device
             return (
-                torch.tensor(MT5Backtest._forecast_ic(factor, target_ret),
+                torch.tensor(MT5Backtest._forecast_ic(factor, target_ret, mask),
                              dtype=torch.float32, device=dev),
-                torch.tensor(MT5Backtest._forecast_ic_stability(factor, target_ret),
-                             dtype=torch.float32, device=dev),
+                torch.tensor(
+                    MT5Backtest._forecast_ic_stability(
+                        factor, target_ret, mask=mask
+                    ),
+                    dtype=torch.float32, device=dev),
             )
         return AlphaEngine._compute_ic(factor, target_ret)
 
@@ -742,6 +769,20 @@ class AlphaEngine:
         feat  = self.data_manager.feat_tensor.to(ModelConfig.DEVICE)
         t_ret = self.data_manager.target_ret.to(ModelConfig.DEVICE)
 
+        # 有效波动中性带：只在 forecast 模式下参与评分。交易模式仍用全量样本，
+        # 因为那里的目标是盈亏，小幅波动照样贡献真实损益，不该被剔除。
+        t_mask = self._move_mask(t_ret)
+        if verbose_header:
+            if t_mask is None:
+                print("   有效波动中性带: 关闭（全部样本参与评分）")
+            else:
+                keep = float(t_mask.float().mean().item())
+                up = float((t_ret[t_mask] > 0).float().mean().item()) \
+                    if bool(t_mask.any()) else 0.0
+                print(f"   有效波动中性带: {ModelConfig.FORECAST_DEADZONE_ATR}×ATR"
+                      f"×sqrt({ModelConfig.TARGET_HORIZON})  "
+                      f"保留 {keep * 100:.1f}% 样本  其中上涨 {up * 100:.1f}%")
+
         # 数据驱动年化因子：按训练数据的实际时间戳估计每年 bar 数，
         # 替代 MT5Backtest 默认的 H1=6240。A 股日线/15min、加密日线等
         # 非 H1 周期不再被按 H1 年化（否则 Sharpe/年化收益被放大数倍）。
@@ -900,7 +941,7 @@ class AlphaEngine:
                 futures = [
                     self._eval_pool.submit(
                         self._eval_formula_task, i, fml, feat, t_ret,
-                        folds, use_wf, factor_pool_snapshot,
+                        folds, use_wf, factor_pool_snapshot, t_mask,
                     )
                     for i, fml in enumerate(all_fmls)
                 ]
@@ -914,7 +955,7 @@ class AlphaEngine:
                 results = [
                     self._eval_formula_task(
                         i, fml, feat, t_ret,
-                        folds, use_wf, factor_pool_snapshot,
+                        folds, use_wf, factor_pool_snapshot, t_mask,
                     )
                     for i, fml in enumerate(all_fmls)
                 ]
@@ -1326,6 +1367,7 @@ class AlphaEngine:
             from .forecast_eval import build_calibration_table, DEFAULT_N_BINS
 
             t_ret = self.data_manager.target_ret
+            t_mask = self._move_mask(t_ret)
             if factor is None:
                 with torch.no_grad():
                     feat = self.data_manager.feat_tensor.to(ModelConfig.DEVICE)
@@ -1334,6 +1376,8 @@ class AlphaEngine:
                 return None
             factor = factor.detach().cpu().float()
             t_ret = t_ret.detach().cpu().float()
+            if t_mask is not None:
+                t_mask = t_mask.detach().cpu().bool()
 
             T = int(t_ret.shape[1])
             H = int(getattr(ModelConfig, "TARGET_HORIZON", 1))
@@ -1342,18 +1386,22 @@ class AlphaEngine:
                 T, self.n_folds, gap=getattr(ModelConfig, "WF_GAP", 20)
             )
 
-            xs, ys = [], []
+            xs, ys, ms = [], [], []
             for f in folds:
                 lo, hi = f["val_start"], min(f["val_end"], valid_end)
                 if hi <= lo:
                     continue
                 xs.append(factor[:, lo:hi].reshape(-1))
                 ys.append(t_ret[:, lo:hi].reshape(-1))
+                if t_mask is not None:
+                    ms.append(t_mask[:, lo:hi].reshape(-1))
             if not xs:
                 return None
 
             table = build_calibration_table(
-                torch.cat(xs), torch.cat(ys), n_bins=DEFAULT_N_BINS
+                torch.cat(xs), torch.cat(ys),
+                n_bins=DEFAULT_N_BINS,
+                mask=torch.cat(ms) if ms else None,
             )
             if not table.get("bins"):
                 return None
@@ -1361,6 +1409,12 @@ class AlphaEngine:
             table["n_folds"] = len(xs)
             table["built_at"] = int(time.time())
             table["is_final"] = is_final
+            # 口径标记：实时端据此判断这张表的 prob_up 是不是「有效波动条件下」的
+            # 概率。缺这个字段即为引入中性带之前的旧表。
+            table["deadzone_atr"] = (
+                0.0 if t_mask is None
+                else float(getattr(ModelConfig, "FORECAST_DEADZONE_ATR", 0.0))
+            )
             return table
         except Exception as exc:  # noqa: BLE001
             try:

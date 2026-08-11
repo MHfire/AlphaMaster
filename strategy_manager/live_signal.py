@@ -7,6 +7,12 @@
 建好的校准表（strategy JSON 的 calibration 字段）：因子值落进哪一档，就报该档历史
 上涨频率，并附上该档的样本数供判断可信度。没有校准表时退回 tanh 仓位口径——那只是
 把因子压到 [-1, 1]，数值范围碰巧像概率但不含任何频率含义，所以此时 prob_up 为 None。
+
+启用有效波动中性带后（校准表带 deadzone_atr 字段），prob_up 是**条件概率**：
+「在未来 H 根确实走出超过 k×ATR 振幅的前提下，上涨的概率」。与之配套的 move_rate
+是该档历史上真的走出有效波动的比例。两者必须一起看——prob_up 再高，若 move_rate
+很低也只说明「真动的时候多半往上，但通常不动」，此时强制观望（见 FORECAST_MIN_MOVE_RATE）。
+中性带引入前建的旧表没有这两个字段，按 move_rate=1 处理，行为与改动前一致。
 """
 from __future__ import annotations
 
@@ -16,11 +22,14 @@ from typing import Any
 import torch
 
 from model_core.features import MT5FeatureEngineer
-from model_core.forecast_eval import MIN_BIN_SAMPLES, lookup_prob_up
+from model_core.forecast_eval import MIN_BIN_SAMPLES, lookup_bin
 from model_core.vm import StackVM
 
-# 档内样本低于此数时，概率标记为不可靠（前端应弱化展示）
+# 档内有效波动样本低于此数时，概率标记为不可靠（前端应弱化展示）
 MIN_PROB_SAMPLES = MIN_BIN_SAMPLES
+
+# 默认低波动闸门：档内有效波动比例低于此值时不给方向
+_DEFAULT_MIN_MOVE_RATE = 0.35
 
 # 默认无信号阈值（与 signal.MIN_TRADE_EXPOSURE 一致）；实际值在调用时从 Config 读取
 _DEFAULT_MIN_EXPOSURE = 0.05
@@ -37,6 +46,17 @@ def _min_trade_exposure() -> float:
         return float(getattr(Config, "MIN_TRADE_EXPOSURE", _DEFAULT_MIN_EXPOSURE))
     except Exception:  # noqa: BLE001
         return _DEFAULT_MIN_EXPOSURE
+
+
+def _min_move_rate() -> float:
+    """低波动闸门阈值，调用时从 ModelConfig 读取以支持热更新。"""
+    try:
+        from model_core.config import ModelConfig
+        return float(getattr(
+            ModelConfig, "FORECAST_MIN_MOVE_RATE", _DEFAULT_MIN_MOVE_RATE
+        ))
+    except Exception:  # noqa: BLE001
+        return _DEFAULT_MIN_MOVE_RATE
 
 
 def _min_bars() -> int:
@@ -150,13 +170,26 @@ def evaluate_signal(
     position = math.tanh(factor_last)          # 连续仓位 [-1, 1]，保留给旧前端
     thr = _min_trade_exposure()
 
-    prob_up, prob_samples = lookup_prob_up(calibration or {}, factor_last)
+    cal = calibration or {}
+    b = lookup_bin(cal, factor_last)
+    prob_up = float(b["prob_up"]) if b else None
+    prob_samples = int(b["n_move"]) if b else 0
+    move_rate = float(b["move_rate"]) if b else None
+    move_thr = _min_move_rate()
+    note = ""
+
     if prob_up is not None:
         # 概率口径：方向由 prob_up 与 0.5 的偏离决定，强度是偏离 0.5 的幅度翻倍，
         # 这样 prob=0.5 → 0，prob=1.0 或 0.0 → 1，与旧的 strength 量纲一致。
         edge = prob_up - 0.5
         strength = min(1.0, abs(edge) * 2.0)
-        if strength < thr:
+        if move_rate is not None and move_rate < move_thr:
+            # 低波动闸门：这一档历史上多数时候原地不动，prob_up 是「真动时」的
+            # 条件概率，此时给方向等于让人去赌一个大概率不会发生的行情。
+            direction = DIR_FLAT
+            note = (f"该档历史上仅 {move_rate:.0%} 的时候走出有效波动"
+                    f"（低于 {move_thr:.0%}），预期振幅不足，先观望")
+        elif strength < thr:
             direction = DIR_FLAT
         else:
             direction = DIR_LONG if edge > 0 else DIR_SHORT
@@ -175,13 +208,18 @@ def evaluate_signal(
         "direction": direction,
         "prob_up": round(prob_up, 4) if prob_up is not None else None,
         "prob_samples": prob_samples,
-        # 档内样本太少时那个概率可能只是「3 次里中了 2 次」，不该当真
+        # 档内有效波动样本太少时那个概率可能只是「3 次里中了 2 次」，不该当真
         "prob_reliable": prob_up is not None and prob_samples >= MIN_PROB_SAMPLES,
-        "horizon": int((calibration or {}).get("horizon") or 0) or None,
+        # 该档历史上真的走出有效波动的比例；旧校准表按 1.0 处理
+        "move_rate": round(move_rate, 4) if move_rate is not None else None,
+        "move_threshold": move_thr,
+        # prob_up 是不是「有效波动条件下」的概率，决定前端怎么措辞
+        "conditional": bool(cal.get("deadzone_atr")),
+        "horizon": int(cal.get("horizon") or 0) or None,
         "strength": round(strength, 4),
         "position": round(position, 4),
         "factor_value": round(factor_last, 6),
         "threshold": thr,
         "bars_used": n_bars,
-        "message": "",
+        "message": note,
     }

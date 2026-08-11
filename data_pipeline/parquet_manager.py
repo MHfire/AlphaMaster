@@ -98,6 +98,7 @@ class ParquetDataManager:
         self.symbol, self.timeframe = parse_parquet_filename(self.file_path)
         self._raw_dict: dict[str, torch.Tensor] | None = None
         self._target_ret: torch.Tensor | None = None
+        self._target_mask: torch.Tensor | None = None
 
     def load(self) -> None:
         df = pd.read_parquet(self.file_path)
@@ -144,9 +145,14 @@ class ParquetDataManager:
         self._target_ret = MT5DataManager._compute_target_ret(
             raw["open"], horizon=horizon
         )
+        self._target_mask = MT5DataManager._compute_move_mask(
+            raw, self._target_ret, horizon=horizon
+        )
+        keep = float(self._target_mask.float().mean().item())
         logger.info(
             f"[数据] 已加载 {self.symbol} {self.timeframe}，"
             f"共 {raw['open'].shape[1]} 根K线，预测跨度 {horizon} 根，"
+            f"有效波动样本 {keep * 100:.1f}%，"
             f"文件 {self.file_path.name}"
         )
 
@@ -169,6 +175,13 @@ class ParquetDataManager:
         if self._target_ret is None:
             raise RuntimeError("Call load() first")
         return self._target_ret
+
+    @property
+    def target_mask(self) -> torch.Tensor:
+        """有效波动掩码 [N, T]（bool），语义见 MT5DataManager.target_mask。"""
+        if self._target_mask is None:
+            raise RuntimeError("Call load() first")
+        return self._target_mask
 
     @property
     def bar_time(self) -> torch.Tensor:

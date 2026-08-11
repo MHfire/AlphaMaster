@@ -4,18 +4,24 @@ model_core/forecast_eval.py — 纯预测模式的「体检报告」
 回答的问题不是「按这个因子下单能赚多少」，而是「这个因子对未来 H 根 bar 的
 涨跌方向判断得准不准、准得稳不稳、能不能换算成可信的概率」。
 
-五组统计，全部只在 walk-forward 的**验证段**上计算：
+六组统计，全部只在 walk-forward 的**验证段**上计算：
 
 1. 命中率     —— 整体/看涨/看跌，附「永远猜多数方向」基线与显著性 p 值
 2. IC 衰减    —— horizon = 1/3/5/10/20 的 IC，以及按月滚动的 IC 序列
 3. 分层测试   —— 因子值分十档，每档未来平均收益 + 单调性（最关键的一项）
 4. 概率校准   —— 每档历史上涨频率，即「因子值 → 上涨概率」的映射表
 5. Regime 分组 —— 涨/震荡/跌三段分别看命中率与 IC
+6. 波动分组   —— 低/中/高 ATR 三段分别看命中率与 IC，回答「静盘里还灵不灵」
 
 刻意不含 Sortino、资金曲线、成本、交易笔数——那些属于交易回测，见 backtest_viz。
 
 分箱边界与命中率阈值一律取自**训练段**再应用到验证段，避免用验证段自己的
 分位数去切验证段（那等于偷看答案，会把命中率系统性抬高）。
+
+有效波动中性带（2026-08-11）：未来 H 根振幅不足 k×ATR%×sqrt(H) 的样本既不算涨
+也不算跌，一律排除在上述统计之外。因此本模块产出的 prob_up 是**条件概率**——
+「在确实走出有效波动的前提下上涨的概率」，必须与同档的 move_rate（该档历史上
+真的走出有效波动的比例）一起解读，单看 prob_up 会高估可操作性。
 """
 
 from __future__ import annotations
@@ -49,31 +55,47 @@ def build_calibration_table(
     factor_vals: Tensor,
     future_ret: Tensor,
     n_bins: int = DEFAULT_N_BINS,
+    mask: Tensor | None = None,
 ) -> dict:
-    """把因子值等频切成 n_bins 档，统计每档历史上涨频率。
+    """把因子值等频切成 n_bins 档，统计每档历史上涨频率与有效波动比例。
 
     这是「因子值 → 上涨概率」的唯一合法换算方式。注意 tanh(factor) 是仓位比例，
     数值同样落在 0~1 但那是仓位不是概率，两者不能混用。
+
+    传入有效波动掩码时：
+      - **分档边界仍取自全体样本**。实时时因子值可能落在任何位置，边界必须覆盖
+        完整取值域；只有档内统计的样本集合被收窄。
+      - prob_up 变成条件概率「该档内确实走出有效波动的样本中涨的比例」，
+        另给 move_rate =「该档内走出有效波动的比例」。两者相乘才是「涨且走得动」
+        的无条件概率，实时端据此拦掉静盘档位。
 
     Args:
         factor_vals: 一维因子值。
         future_ret:  与之同下标对齐的未来 H 根 bar 收益。
         n_bins:      档位数。
+        mask:        与之同下标对齐的有效波动掩码；None 表示全部计入。
 
     Returns:
-        {"n_bins", "edges", "bins": [{lo, hi, prob_up, n, mean_ret}], "n_samples",
-         "base_rate"}；样本不足时 bins 为空。
+        {"n_bins", "edges", "bins": [{lo, hi, prob_up, n, n_move, move_rate,
+         mean_ret}], "n_samples", "n_move", "move_rate", "base_rate"}；
+        样本不足时 bins 为空。
     """
     x = factor_vals.flatten().float()
     y = future_ret.flatten().float()
     n = min(x.numel(), y.numel())
     x, y = x[:n], y[:n]
 
+    if mask is None:
+        m = torch.ones_like(x, dtype=torch.bool)
+    else:
+        m = mask.flatten().bool()[:n]
+
     finite = torch.isfinite(x) & torch.isfinite(y)
-    x, y = x[finite], y[finite]
+    x, y, m = x[finite], y[finite], m[finite]
     if x.numel() < n_bins * 2:
         return {"n_bins": n_bins, "edges": [], "bins": [],
-                "n_samples": int(x.numel()), "base_rate": 0.0}
+                "n_samples": int(x.numel()), "n_move": int(m.sum().item()),
+                "move_rate": 0.0, "base_rate": 0.0}
 
     qs = torch.linspace(0, 1, n_bins + 1, dtype=x.dtype)[1:-1]
     edges = torch.quantile(x, qs)
@@ -83,55 +105,80 @@ def build_calibration_table(
     idx = torch.bucketize(x, edges)
     bins = []
     for b in range(int(edges.numel()) + 1):
-        mask = idx == b
-        cnt = int(mask.sum().item())
+        in_bin = idx == b
+        cnt = int(in_bin.sum().item())
         if cnt == 0:
             continue
-        yb = y[mask]
-        xb = x[mask]
+        xb = x[in_bin]
+        moved = in_bin & m
+        n_move = int(moved.sum().item())
+        ym = y[moved]
         bins.append({
             "lo": float(xb.min().item()),
             "hi": float(xb.max().item()),
-            "prob_up": float((yb > 0).float().mean().item()),
+            # 该档没有任何有效波动样本时概率无从谈起，留 0.5 表示「不知道」，
+            # 由调用方靠 n_move 判断可信度。
+            "prob_up": float((ym > 0).float().mean().item()) if n_move else 0.5,
             "n": cnt,
-            "mean_ret": float(yb.mean().item()),
+            "n_move": n_move,
+            "move_rate": round(n_move / cnt, 4),
+            "mean_ret": float(ym.mean().item()) if n_move else 0.0,
         })
 
+    n_move_total = int(m.sum().item())
     return {
         "n_bins": len(bins),
         "edges": [float(v) for v in edges.tolist()],
         "bins": bins,
         "n_samples": int(x.numel()),
-        "base_rate": float((y > 0).float().mean().item()),
+        "n_move": n_move_total,
+        "move_rate": round(n_move_total / max(1, int(x.numel())), 4),
+        "base_rate": (
+            float((y[m] > 0).float().mean().item()) if n_move_total else 0.0
+        ),
     }
 
 
-def lookup_prob_up(calibration: dict, value: float) -> tuple[float | None, int]:
-    """查校准表：因子值落在哪一档，该档历史上涨概率与样本数是多少。
+def lookup_bin(calibration: dict, value: float) -> dict | None:
+    """查校准表：因子值落在哪一档，返回该档的完整统计。
 
     Returns:
-        (上涨概率, 该档样本数)；表不可用时返回 (None, 0)。
-        样本数由调用方判断是否足够（见 MIN_BIN_SAMPLES），太少的档位不该展示成
+        该档字典（含 prob_up / n / n_move / move_rate / mean_ret）；表不可用或
+        因子值非有限时返回 None。
+
+        n_move 由调用方判断是否足够（见 MIN_BIN_SAMPLES），太少的档位不该展示成
         「概率 70%」——那可能只是 3 个样本里中了 2 个。
+
+        引入中性带之前生成的旧表没有 n_move / move_rate，此处按「全部样本都算
+        有效波动」补齐，使旧表在实时端的行为与改动前完全一致。
     """
     if not calibration:
-        return None, 0
+        return None
     bins = calibration.get("bins") or []
     edges = calibration.get("edges") or []
-    if not bins:
-        return None, 0
-    if len(bins) != len(edges) + 1:
-        return None, 0
+    if not bins or len(bins) != len(edges) + 1:
+        return None
     if not math.isfinite(value):
-        return None, 0
+        return None
 
     pos = 0
     for e in edges:
         if value <= e:
             break
         pos += 1
-    b = bins[min(pos, len(bins) - 1)]
-    return float(b["prob_up"]), int(b["n"])
+    b = dict(bins[min(pos, len(bins) - 1)])
+    if "n_move" not in b:
+        b["n_move"] = int(b.get("n", 0))
+        b["move_rate"] = 1.0
+    return b
+
+
+def lookup_prob_up(calibration: dict, value: float) -> tuple[float | None, int]:
+    """lookup_bin 的简化包装：只取 (上涨概率, 该档有效波动样本数)。"""
+    b = lookup_bin(calibration, value)
+    if b is None:
+        return None, 0
+    return float(b["prob_up"]), int(b["n_move"])
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -201,6 +248,7 @@ def _val_slices(T: int, n_folds: int, gap: int) -> tuple[list[dict], list[tuple[
 def _hit_stats(
     factor: Tensor, ret: Tensor, thresholds: list[float],
     slices: list[tuple[int, int]], horizon: int,
+    mask: Tensor | None = None,
 ) -> dict:
     """命中率：整体 / 看涨 / 看跌，含基线与显著性。
 
@@ -210,10 +258,14 @@ def _hit_stats(
     主指标是**平衡准确率**（涨样本命中率与跌样本命中率的均值），基线固定 0.5。
     整体命中率也一并给出，但它会被涨跌样本不平衡带偏：H=5 时约六成窗口是跌的，
     「永远猜跌」整体命中率就有 58%，拿它当基线会把有效因子误判成无效。
+
+    传入 mask 后只统计走出有效波动的样本，n_samples 也随之变成过滤后的数量；
+    被剔除的比例单独记在 move_rate 里。
     """
     hit_all = tp = tn = 0
     n_all = n_call_up = n_call_down = 0
     n_up = n_down = 0
+    n_total = 0
 
     for (lo, hi), thr in zip(slices, thresholds):
         f = factor[lo:hi]
@@ -222,9 +274,15 @@ def _hit_stats(
             continue
         pred_up = f > thr
         actual_up = r > 0
+        n_total += int(f.numel())
+        if mask is not None:
+            m = mask[lo:hi].bool()
+            pred_up, actual_up = pred_up[m], actual_up[m]
+            if pred_up.numel() == 0:
+                continue
 
         hit_all += int((pred_up == actual_up).sum().item())
-        n_all += int(f.numel())
+        n_all += int(pred_up.numel())
         n_up += int(actual_up.sum().item())
         n_down += int((~actual_up).sum().item())
         n_call_up += int(pred_up.sum().item())
@@ -233,7 +291,8 @@ def _hit_stats(
         tn += int((~pred_up & ~actual_up).sum().item())
 
     if n_all == 0 or n_up == 0 or n_down == 0:
-        return {"n_samples": n_all}
+        return {"n_samples": n_all, "n_total": n_total,
+                "move_rate": round(n_all / max(1, n_total), 4)}
 
     tpr = tp / n_up
     tnr = tn / n_down
@@ -241,6 +300,9 @@ def _hit_stats(
 
     return {
         "n_samples": n_all,
+        # 验证段总样本与其中走出有效波动的比例：命中率只在后者上评判
+        "n_total": n_total,
+        "move_rate": round(n_all / max(1, n_total), 4),
         "n_effective": round(n_all / max(1, horizon), 1),
         "balanced": round(balanced, 4),
         "baseline": 0.5,
@@ -256,22 +318,44 @@ def _hit_stats(
     }
 
 
+def _atr_pct(raw2d: dict | None) -> Tensor | None:
+    """一维 ATR%（因果），与中性带阈值同源；缺 OHLC 时返回 None。"""
+    if raw2d is None:
+        return None
+    from .features import MT5FeatureEngineer
+
+    w = max(2, int(getattr(ModelConfig, "FORECAST_ATR_WINDOW", 14)))
+    close = raw2d["close"]
+    atr = MT5FeatureEngineer._atr(close, raw2d["high"], raw2d["low"], w=w)
+    return (atr / close.clamp(min=1e-9))[0]
+
+
 def _ic_decay(
     factor: Tensor, opens: Tensor, slices: list[tuple[int, int]],
-    horizons: tuple[int, ...],
+    horizons: tuple[int, ...], raw2d: dict | None = None,
 ) -> list[dict]:
-    """不同 horizon 下的 IC，用来看预测力衰减多快。"""
+    """不同 horizon 下的 IC，用来看预测力衰减多快。
+
+    每个 horizon 用自己的中性带阈值（k×ATR%×sqrt(h)，随 h 放大），否则短 horizon
+    会被大量原地不动的样本压平，衰减曲线的形状失真。
+    """
     out = []
     for h in horizons:
         tgt = MT5DataManager._compute_target_ret(opens.unsqueeze(0), horizon=h)[0]
+        move_h = _move_mask_1d(raw2d, tgt, h)
         xs, ys = [], []
         for lo, hi in slices:
             # 末尾 h+1 根的 target 是补零的边界值，纳入会稀释 IC。
             end = min(hi, tgt.numel() - h - 1)
             if end <= lo:
                 continue
-            xs.append(factor[lo:end])
-            ys.append(tgt[lo:end])
+            if move_h is None:
+                xs.append(factor[lo:end])
+                ys.append(tgt[lo:end])
+            else:
+                m = move_h[lo:end]
+                xs.append(factor[lo:end][m])
+                ys.append(tgt[lo:end][m])
         if not xs:
             out.append({"horizon": h, "ic": 0.0, "n": 0})
             continue
@@ -287,7 +371,7 @@ def _ic_decay(
 
 def _ic_monthly(
     factor: Tensor, ret: Tensor, times: Tensor | None,
-    slices: list[tuple[int, int]],
+    slices: list[tuple[int, int]], move_mask: Tensor | None = None,
 ) -> list[dict]:
     """按月滚动的 IC 序列：识别「前两年准、后一年失效」这类衰减。
 
@@ -304,6 +388,8 @@ def _ic_monthly(
         for t in range(lo, hi):
             ts = int(times[t].item())
             if ts <= 0:
+                continue
+            if move_mask is not None and not bool(move_mask[t]):
                 continue
             key = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m")
             buckets[key].append((float(factor[t].item()), float(ret[t].item())))
@@ -323,7 +409,10 @@ def _ic_monthly(
     return out
 
 
-def _decile_stats(factor_val: Tensor, ret_val: Tensor, bin_edges: Tensor) -> dict:
+def _decile_stats(
+    factor_val: Tensor, ret_val: Tensor, bin_edges: Tensor,
+    move_mask: Tensor | None = None,
+) -> dict:
     """分层测试：因子值分十档，看每档未来平均收益是否单调。
 
     这是最关键的一项。IC 高但不单调，说明相关性来自少数极端样本；单调才意味着
@@ -333,21 +422,31 @@ def _decile_stats(factor_val: Tensor, ret_val: Tensor, bin_edges: Tensor) -> dic
     重合后实际档数会远少于 10。少于 3 档时秩相关没有意义（两点必然完美相关或
     完全无关），此时 monotonicity 返回 None 而非 0.0——0.0 会被读成「毫无单调性」，
     但真实情况是「档位太少，这项测不出来」。
+
+    move_mask 与校准表同口径：档位划分用全体样本，档内收益只统计走出有效波动的
+    样本，并附上该档的 move_rate。
     """
     if bin_edges.numel() == 0 or factor_val.numel() == 0:
         return {"bins": [], "monotonicity": None, "top_minus_bottom": 0.0}
 
+    if move_mask is None:
+        move_mask = torch.ones_like(factor_val, dtype=torch.bool)
+
     idx = torch.bucketize(factor_val, bin_edges)
     rows = []
     for b in range(int(bin_edges.numel()) + 1):
-        mask = idx == b
-        cnt = int(mask.sum().item())
+        in_bin = idx == b
+        cnt = int(in_bin.sum().item())
         if cnt == 0:
             continue
-        rb = ret_val[mask]
+        rb = ret_val[in_bin & move_mask]
+        if rb.numel() == 0:
+            continue
         rows.append({
             "bin": b + 1,
             "n": cnt,
+            "n_move": int(rb.numel()),
+            "move_rate": round(rb.numel() / cnt, 4),
             "mean_ret": round(float(rb.mean().item()), 6),
             "up_rate": round(float((rb > 0).float().mean().item()), 4),
         })
@@ -365,8 +464,49 @@ def _decile_stats(factor_val: Tensor, ret_val: Tensor, bin_edges: Tensor) -> dic
     }
 
 
+def _group_stats(
+    factor_val: Tensor, ret_val: Tensor, groups: dict[str, Tensor],
+    key: str, move_mask: Tensor | None = None,
+) -> list[dict]:
+    """在若干互斥分组上分别算命中率与 IC。
+
+    看涨/看跌阈值取该组**全部**样本的因子中位数（不受有效波动筛选影响），
+    命中率与 IC 只在走出有效波动的样本上统计，与主口径一致。
+    """
+    if move_mask is None:
+        move_mask = torch.ones_like(factor_val, dtype=torch.bool)
+
+    out = []
+    for name, sel in groups.items():
+        cnt = int(sel.sum().item())
+        thr = factor_val[sel].median() if cnt else torch.tensor(0.0)
+        moved = sel & move_mask
+        f = factor_val[moved]
+        r = ret_val[moved]
+        actual_up = r > 0
+        n_up = int(actual_up.sum().item())
+        n_dn = int(f.numel()) - n_up
+        row = {key: name, "n": cnt, "n_move": int(f.numel()),
+               "move_rate": round(f.numel() / cnt, 4) if cnt else None}
+        if f.numel() < MIN_BIN_SAMPLES or n_up == 0 or n_dn == 0:
+            row.update({"balanced": None, "up_rate": None, "ic": None})
+            out.append(row)
+            continue
+        pred_up = f > thr
+        tpr = (pred_up & actual_up).sum().item() / n_up
+        tnr = ((~pred_up) & (~actual_up)).sum().item() / n_dn
+        row.update({
+            "balanced": round(0.5 * (tpr + tnr), 4),
+            "up_rate": round(n_up / int(f.numel()), 4),
+            "ic": round(MT5Backtest._pearson(f, r), 4),
+        })
+        out.append(row)
+    return out
+
+
 def _regime_stats(
     factor_val: Tensor, ret_val: Tensor, trail_val: Tensor, threshold: float,
+    move_mask: Tensor | None = None,
 ) -> list[dict]:
     """按行情状态分组统计。
 
@@ -378,34 +518,61 @@ def _regime_stats(
         "震荡": (trail_val >= -threshold) & (trail_val <= threshold),
         "下跌": trail_val < -threshold,
     }
-    out = []
-    for name, mask in groups.items():
-        cnt = int(mask.sum().item())
-        f = factor_val[mask]
-        r = ret_val[mask]
-        actual_up = r > 0
-        n_up = int(actual_up.sum().item())
-        n_dn = cnt - n_up
-        if cnt < MIN_BIN_SAMPLES or n_up == 0 or n_dn == 0:
-            out.append({"regime": name, "n": cnt, "balanced": None,
-                        "up_rate": None, "ic": None})
-            continue
-        pred_up = f > f.median()
-        tpr = (pred_up & actual_up).sum().item() / n_up
-        tnr = ((~pred_up) & (~actual_up)).sum().item() / n_dn
-        out.append({
-            "regime": name,
-            "n": cnt,
-            "balanced": round(0.5 * (tpr + tnr), 4),
-            "up_rate": round(n_up / cnt, 4),
-            "ic": round(MT5Backtest._pearson(f, r), 4),
-        })
-    return out
+    return _group_stats(factor_val, ret_val, groups, "regime", move_mask)
+
+
+def _vol_regime_stats(
+    factor_val: Tensor, ret_val: Tensor, atr_val: Tensor,
+    move_mask: Tensor | None = None,
+) -> list[dict]:
+    """按波动水平分组统计：低 / 中 / 高 ATR 各三分之一。
+
+    直接回答「这个因子是不是只在放量大波动里有效、一进地量就失灵」。大盘蓝筹与
+    震荡区间的可预测性差，主要就体现在低波动组——那一组的 move_rate 会明显偏低，
+    balanced 也更贴近 0.5。波动分位取自验证段自身，只是描述性分组，不参与选优。
+    """
+    if atr_val.numel() == 0:
+        return []
+    q1 = atr_val.quantile(1.0 / 3.0)
+    q2 = atr_val.quantile(2.0 / 3.0)
+    groups = {
+        "低波动": atr_val <= q1,
+        "中波动": (atr_val > q1) & (atr_val <= q2),
+        "高波动": atr_val > q2,
+    }
+    return _group_stats(factor_val, ret_val, groups, "vol_regime", move_mask)
 
 
 # ──────────────────────────────────────────────────────────────────────────
 # 入口
 # ──────────────────────────────────────────────────────────────────────────
+
+def _bar_dict(bars: dict | None, opens: Tensor) -> dict | None:
+    """把一维 OHLC 序列整理成 _compute_move_mask 要的 [1, T] 字典。"""
+    if not bars:
+        return None
+    try:
+        return {
+            "open":  opens.unsqueeze(0).float(),
+            "high":  bars["high"].unsqueeze(0).float(),
+            "low":   bars["low"].unsqueeze(0).float(),
+            "close": bars["close"].unsqueeze(0).float(),
+        }
+    except (KeyError, AttributeError):
+        return None
+
+
+def _move_mask_1d(raw2d: dict | None, target: Tensor, horizon: int) -> Tensor | None:
+    """按给定 horizon 生成一维有效波动掩码；缺 OHLC 或中性带关闭时返回 None。"""
+    if raw2d is None:
+        return None
+    m = MT5DataManager._compute_move_mask(
+        raw2d, target.unsqueeze(0), horizon=horizon
+    )[0]
+    # 中性带关闭时 _compute_move_mask 返回全 True，等价于不过滤，直接退成 None
+    # 让下游走原路径，避免多余的布尔索引开销。
+    return None if bool(m.all()) else m
+
 
 def evaluate_symbol(
     factor: Tensor,
@@ -416,6 +583,7 @@ def evaluate_symbol(
     n_folds: int = 5,
     gap: int | None = None,
     n_bins: int = DEFAULT_N_BINS,
+    bars: dict | None = None,
 ) -> dict:
     """对单个品种做预测体检。
 
@@ -425,6 +593,9 @@ def evaluate_symbol(
         times:   一维 Unix 秒时间戳 [T]，用于按月 IC；可省略。
         horizon: 主预测跨度，默认取 ModelConfig.TARGET_HORIZON。
         n_folds/gap: walk-forward 参数，默认与训练一致。
+        bars:    含 "high"/"low"/"close" 的一维序列字典，用于算 ATR 中性带与
+                 波动分组。省略时退回不设中性带的旧口径（此时 prob_up 是无条件
+                 概率，move_rate 恒为 1）。
 
     Returns:
         统计字典，所有数值均只在验证段上得出。
@@ -434,6 +605,8 @@ def evaluate_symbol(
     T = int(factor.numel())
 
     target = MT5DataManager._compute_target_ret(opens.unsqueeze(0), horizon=H)[0]
+    raw2d = _bar_dict(bars, opens)
+    move = _move_mask_1d(raw2d, target, H)
     # 末尾 H+1 根是补零边界，不是真实答案，一律排除。
     valid_end = max(0, T - H - 1)
 
@@ -456,6 +629,12 @@ def evaluate_symbol(
 
     f_val = torch.cat([factor[lo:hi] for lo, hi in slices])
     r_val = torch.cat([target[lo:hi] for lo, hi in slices])
+    m_val = (
+        torch.cat([move[lo:hi] for lo, hi in slices]) if move is not None else None
+    )
+
+    # IC / IC 稳定性同样只看有效波动样本，与命中率、校准表保持同一口径
+    f_ic, r_ic = (f_val, r_val) if m_val is None else (f_val[m_val], r_val[m_val])
 
     # 分层与校准用第一折训练段的边界（各折边界不同则无法合并分档）
     bin_edges = edge_list[0] if edge_list else torch.tensor([])
@@ -469,23 +648,36 @@ def evaluate_symbol(
     trail_val = torch.cat([trail[lo:hi] for lo, hi in slices])
     regime_thr = float(trail_val.abs().quantile(0.5).item())
 
+    # 波动分组用与中性带同源的 ATR%（因果，只看过去 window 根）
+    atr_pct = _atr_pct(raw2d)
+    atr_val = (
+        torch.cat([atr_pct[lo:hi] for lo, hi in slices])
+        if atr_pct is not None else torch.tensor([])
+    )
+
     return {
         "horizon": H,
         "n_folds": len(slices),
         "gap": gap,
         "val_ranges": [[lo, hi] for lo, hi in slices],
         "n_samples": int(f_val.numel()),
-        "hit": _hit_stats(factor, target, thresholds, slices, H),
-        "ic": round(MT5Backtest._pearson(f_val, r_val), 4),
+        "deadzone_atr": (
+            float(getattr(ModelConfig, "FORECAST_DEADZONE_ATR", 0.0))
+            if move is not None else 0.0
+        ),
+        "hit": _hit_stats(factor, target, thresholds, slices, H, move),
+        "ic": round(MT5Backtest._pearson(f_ic, r_ic), 4),
         "ic_stability": round(
             MT5Backtest._forecast_ic_stability(
-                f_val.unsqueeze(0), r_val.unsqueeze(0)
+                f_val.unsqueeze(0), r_val.unsqueeze(0),
+                mask=None if m_val is None else m_val.unsqueeze(0),
             ), 3),
-        "ic_decay": _ic_decay(factor, opens, slices, horizons),
-        "ic_monthly": _ic_monthly(factor, target, times, slices),
-        "deciles": _decile_stats(f_val, r_val, bin_edges),
-        "calibration": build_calibration_table(f_val, r_val, n_bins),
-        "regimes": _regime_stats(f_val, r_val, trail_val, regime_thr),
+        "ic_decay": _ic_decay(factor, opens, slices, horizons, raw2d),
+        "ic_monthly": _ic_monthly(factor, target, times, slices, move),
+        "deciles": _decile_stats(f_val, r_val, bin_edges, m_val),
+        "calibration": build_calibration_table(f_val, r_val, n_bins, m_val),
+        "regimes": _regime_stats(f_val, r_val, trail_val, regime_thr, m_val),
+        "vol_regimes": _vol_regime_stats(f_val, r_val, atr_val, m_val),
     }
 
 
@@ -499,7 +691,8 @@ def evaluate_forecast(
 
     Args:
         factors:  [N, T] 因子张量。
-        raw_dict: 含 "open"（[N, T]）与可选 "time"（[N, T]）。
+        raw_dict: 含 "open"（[N, T]）与可选 "high"/"low"/"close"/"time"（[N, T]）。
+                  缺 high/low/close 时无法算 ATR，中性带与波动分组自动跳过。
         symbols:  品种名，长度 N。
 
     Returns:
@@ -507,15 +700,24 @@ def evaluate_forecast(
     """
     opens = raw_dict["open"]
     times = raw_dict.get("time")
+    has_ohlc = all(k in raw_dict for k in ("high", "low", "close"))
     out: dict = {
         "mode": "forecast",
         "horizon": int(kwargs.get("horizon") or ModelConfig.TARGET_HORIZON),
+        "deadzone_atr": (
+            float(getattr(ModelConfig, "FORECAST_DEADZONE_ATR", 0.0))
+            if has_ohlc else 0.0
+        ),
         "symbols": {},
     }
     for i, sym in enumerate(symbols):
         out["symbols"][sym] = evaluate_symbol(
             factors[i], opens[i],
             times[i] if times is not None else None,
+            bars=(
+                {k: raw_dict[k][i] for k in ("high", "low", "close")}
+                if has_ohlc else None
+            ),
             **kwargs,
         )
     return out

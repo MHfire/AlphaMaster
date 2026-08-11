@@ -421,6 +421,7 @@ class MT5Backtest:
         train_end:   int,
         val_start:   int,
         val_end:     int,
+        mask:        Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """在指定训练/验证切片上计算组合多目标得分。
 
@@ -429,12 +430,13 @@ class MT5Backtest:
           - OOS Sortino <= 0：乘以 0.1~0.5 惩罚，强制冠军必须在验证段盈利
           - OOS Sortino > 0：乘以最多 1.2 奖励
 
-        forecast 模式下不存在仓位与盈亏，门控改用验证段 IC 方向。
+        forecast 模式下不存在仓位与盈亏，门控改用验证段 IC 方向；mask 为有效波动
+        中性带，仅该模式使用，交易模式下忽略。
         """
         if ModelConfig.REWARD_MODE == "forecast":
             return self._evaluate_fold_forecast(
                 factors, target_ret,
-                train_start, train_end, val_start, val_end,
+                train_start, train_end, val_start, val_end, mask,
             )
 
         position = compute_target_positions_stateless(factors)  # neutral band
@@ -485,29 +487,40 @@ class MT5Backtest:
         train_end:   int,
         val_start:   int,
         val_end:     int,
+        mask:        Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """forecast 模式的 fold 评估。
 
         没有换手率惩罚（不下单就没有换手），OOS 门控从 Sortino 换成验证段 IC：
         验证段 IC 与训练段反号或近似为零，说明预测力没有延续，重罚。
         """
+        m_tr = None if mask is None else mask[:, train_start:train_end]
+        m_va = None if mask is None else mask[:, val_start:val_end]
+
         train_score = self._forecast_objective(
             factors[:, train_start:train_end],
             target_ret[:, train_start:train_end],
+            m_tr,
         )
         base_val = self._forecast_objective(
             factors[:, val_start:val_end],
             target_ret[:, val_start:val_end],
+            m_va,
         )
 
         ic_train = self._forecast_ic(
-            factors[:, train_start:train_end], target_ret[:, train_start:train_end]
+            factors[:, train_start:train_end], target_ret[:, train_start:train_end],
+            m_tr,
         )
         ic_val = self._forecast_ic(
-            factors[:, val_start:val_end], target_ret[:, val_start:val_end]
+            factors[:, val_start:val_end], target_ret[:, val_start:val_end], m_va,
         )
 
-        n_val = (val_end - val_start) * factors.shape[0]
+        # 噪声阈值必须按过滤后的样本数标定，否则中性带剔掉样本后阈值偏松
+        n_val = (
+            (val_end - val_start) * factors.shape[0]
+            if m_va is None else int(m_va.sum().item())
+        )
         floor = self._ic_noise_floor(n_val)
 
         if abs(ic_val) < floor:
@@ -597,12 +610,33 @@ class MT5Backtest:
         return float(max(-1.0, min(1.0, corr.item())))
 
     @staticmethod
-    def _forecast_ic(factors: Tensor, target_ret: Tensor) -> float:
-        """因子与未来 H 根收益的相关性（各品种取均值）。"""
-        ics = [
-            MT5Backtest._pearson(factors[n], target_ret[n])
-            for n in range(factors.shape[0])
-        ]
+    def _apply_mask(
+        factors: Tensor, target_ret: Tensor, mask: Tensor | None
+    ) -> tuple[Tensor, Tensor]:
+        """按有效波动掩码筛出一维的 (因子, 收益) 对。
+
+        掩码为 None 时退化成简单展平，行为与未引入中性带时一致。
+        """
+        if mask is None:
+            return factors.reshape(-1), target_ret.reshape(-1)
+        m = mask.reshape(-1).bool()
+        return factors.reshape(-1)[m], target_ret.reshape(-1)[m]
+
+    @staticmethod
+    def _forecast_ic(
+        factors: Tensor, target_ret: Tensor, mask: Tensor | None = None
+    ) -> float:
+        """因子与未来 H 根收益的相关性（各品种取均值）。
+
+        传入掩码时只统计走出有效波动的样本：振幅接近零的样本方向本就是掷硬币，
+        留在相关性里只会稀释信号。
+        """
+        ics = []
+        for n in range(factors.shape[0]):
+            f, r = MT5Backtest._apply_mask(
+                factors[n], target_ret[n], None if mask is None else mask[n]
+            )
+            ics.append(MT5Backtest._pearson(f, r))
         ics = [v for v in ics if v != 0.0]
         if not ics:
             return 0.0
@@ -610,7 +644,8 @@ class MT5Backtest:
 
     @staticmethod
     def _forecast_ic_stability(
-        factors: Tensor, target_ret: Tensor, n_chunks: int = 5
+        factors: Tensor, target_ret: Tensor, n_chunks: int = 5,
+        mask: Tensor | None = None,
     ) -> float:
         """时间维度上的 IC 稳定性（IR）：把区间切成若干段，段间 IC 均值/标准差。
 
@@ -632,7 +667,11 @@ class MT5Backtest:
             for c in range(chunks):
                 lo = c * size
                 hi = T if c == chunks - 1 else (c + 1) * size
-                ic = MT5Backtest._pearson(factors[n, lo:hi], target_ret[n, lo:hi])
+                f, r = MT5Backtest._apply_mask(
+                    factors[n, lo:hi], target_ret[n, lo:hi],
+                    None if mask is None else mask[n, lo:hi],
+                )
+                ic = MT5Backtest._pearson(f, r)
                 if ic != 0.0:
                     ics.append(ic)
 
@@ -644,7 +683,7 @@ class MT5Backtest:
 
     @staticmethod
     def _hit_rate(
-        factors: Tensor, target_ret: Tensor
+        factors: Tensor, target_ret: Tensor, mask: Tensor | None = None
     ) -> tuple[float, float, int]:
         """方向命中率（平衡口径）与基线。
 
@@ -658,6 +697,10 @@ class MT5Backtest:
         命中率项会退化成一个恒定负分。平衡口径下任何常数预测都恰好 0.5，
         所以基线固定是 0.5，与样本涨跌比无关。
 
+        传入 mask 时只在走出有效波动的样本上评判。注意中位数阈值仍取自
+        **未过滤**的因子分布——「看涨还是看跌」是因子自身的属性，不该随答案的
+        筛选而变；只有统计对错的样本集合被收窄。
+
         Returns:
             (平衡准确率, 基线 0.5, 样本数)，样本不足时返回 (0, 0, 0)。
         """
@@ -670,6 +713,11 @@ class MT5Backtest:
                 continue
             pred_up = f > f.median()
             actual_up = r > 0
+            if mask is not None:
+                m = mask[n].bool()
+                pred_up, actual_up = pred_up[m], actual_up[m]
+            if pred_up.numel() < _FORECAST_MIN_CHUNK_BARS:
+                continue
             n_up = int(actual_up.sum().item())
             n_dn = int(actual_up.numel() - n_up)
             if n_up == 0 or n_dn == 0:
@@ -677,14 +725,16 @@ class MT5Backtest:
             tpr = (pred_up & actual_up).sum().item() / n_up
             tnr = ((~pred_up) & (~actual_up)).sum().item() / n_dn
             accs.append(0.5 * (tpr + tnr))
-            total += int(f.numel())
+            total += int(pred_up.numel())
 
         if not accs:
             return 0.0, 0.0, 0
         return sum(accs) / len(accs), 0.5, total
 
     @staticmethod
-    def _forecast_consistency(factors: Tensor, target_ret: Tensor) -> float:
+    def _forecast_consistency(
+        factors: Tensor, target_ret: Tensor, mask: Tensor | None = None
+    ) -> float:
         """前后半段一致性：两段 IC 同号且都不平凡才给正分，反号重罚。
 
         与 _half_consistency_bonus 同思路，但判据是 IC 而非 pnl。
@@ -693,9 +743,15 @@ class MT5Backtest:
         if T < 2 * _FORECAST_MIN_CHUNK_BARS:
             return 0.0
         half = T // 2
-        ic1 = MT5Backtest._forecast_ic(factors[:, :half], target_ret[:, :half])
-        ic2 = MT5Backtest._forecast_ic(factors[:, half:], target_ret[:, half:])
-        floor = MT5Backtest._ic_noise_floor(half * factors.shape[0])
+        m1 = None if mask is None else mask[:, :half]
+        m2 = None if mask is None else mask[:, half:]
+        ic1 = MT5Backtest._forecast_ic(factors[:, :half], target_ret[:, :half], m1)
+        ic2 = MT5Backtest._forecast_ic(factors[:, half:], target_ret[:, half:], m2)
+
+        # 噪声阈值按**过滤后**的样本数算：中性带剔掉约四成样本后，噪声 IC 的
+        # 标准差会相应变大，沿用全量样本数会让阈值偏松，把噪声当成一致性。
+        n1 = half * factors.shape[0] if m1 is None else int(m1.sum().item())
+        floor = MT5Backtest._ic_noise_floor(n1)
 
         if abs(ic1) < floor or abs(ic2) < floor:
             return 0.0                      # 至少有一段落在噪声里，不算一致
@@ -704,17 +760,23 @@ class MT5Backtest:
         return 0.5
 
     @staticmethod
-    def _forecast_objective(factors: Tensor, target_ret: Tensor) -> Tensor:
+    def _forecast_objective(
+        factors: Tensor, target_ret: Tensor, mask: Tensor | None = None
+    ) -> Tensor:
         """纯预测评分：只看「未来 H 根更可能涨还是跌」预测得准不准。
 
         刻意不含年化收益、Sortino、Calmar、换手率、成本等交易产物——那些是
         「按信号下单后」的结果，预测任务里没有下单这一步，纳入只会让搜索
         偏向恰好在历史行情下赚钱的因子。
+
+        mask 是有效波动中性带（见 MT5DataManager._compute_move_mask）：未来振幅
+        不足 k×ATR 的样本方向没有意义，四项指标一律不统计它们，否则搜索会把
+        大量掷硬币样本上的偶然正确当成预测力。
         """
-        ic = MT5Backtest._forecast_ic(factors, target_ret)
-        ic_stab = MT5Backtest._forecast_ic_stability(factors, target_ret)
-        hit, base, _ = MT5Backtest._hit_rate(factors, target_ret)
-        consist = MT5Backtest._forecast_consistency(factors, target_ret)
+        ic = MT5Backtest._forecast_ic(factors, target_ret, mask)
+        ic_stab = MT5Backtest._forecast_ic_stability(factors, target_ret, mask=mask)
+        hit, base, _ = MT5Backtest._hit_rate(factors, target_ret, mask)
+        consist = MT5Backtest._forecast_consistency(factors, target_ret, mask)
 
         ic_score = max(-3.0, min(3.0, ic * _FORECAST_IC_SCALE))
         hit_score = max(-3.0, min(3.0, (hit - base) * _FORECAST_HIT_SCALE))
@@ -734,6 +796,7 @@ class MT5Backtest:
         pnl:        Tensor,
         position:   Tensor,
         eval_bars:  int = 0,
+        mask:       Tensor | None = None,
     ) -> Tensor:
         """收益优先的多目标评分（2026-07-04 重构）。
 
@@ -747,7 +810,7 @@ class MT5Backtest:
         2026-08-10: 新增 forecast 模式 — 纯预测，完全绕开下方所有交易类指标。
         """
         if ModelConfig.REWARD_MODE == "forecast":
-            return self._forecast_objective(factors, target_ret)
+            return self._forecast_objective(factors, target_ret, mask)
 
         N = pnl.shape[0]
 
@@ -865,18 +928,25 @@ class MT5Backtest:
         factors:    Tensor,
         raw_dict:   dict,
         target_ret: Tensor,
+        mask:       Tensor | None = None,
     ) -> tuple[Tensor, float]:
-        """评估一组 Alpha 因子（含 OOS 80/20 门控）。"""
+        """评估一组 Alpha 因子（含 OOS 80/20 门控）。
+
+        mask 为 forecast 模式的有效波动中性带，交易模式下忽略。
+        """
         if ModelConfig.REWARD_MODE == "forecast":
             T = factors.shape[1]
             split = int(math.floor(T * 0.8))
             # 只取 val_score：它已经含了 OOS 门控，与交易模式下 score 的语义一致。
             _, score = self._evaluate_fold_forecast(
-                factors, target_ret, 0, split, split, T
+                factors, target_ret, 0, split, split, T, mask
             )
             # 第二个返回值在交易模式下是 OOS 平均盈亏，预测模式换成验证段 IC，
             # 调用方只用于日志展示。
-            return score, self._forecast_ic(factors[:, split:], target_ret[:, split:])
+            return score, self._forecast_ic(
+                factors[:, split:], target_ret[:, split:],
+                None if mask is None else mask[:, split:],
+            )
 
         position = compute_target_positions_stateless(factors)
 

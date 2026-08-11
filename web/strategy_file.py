@@ -128,8 +128,13 @@ def _calibration_summary(calibration: Any) -> dict[str, Any] | None:
     return {
         "n_bins": len(bins),
         "n_samples": calibration.get("n_samples"),
+        # 走出有效波动的样本数与占比：prob_up 是在这部分样本上算的条件概率
+        "n_move": calibration.get("n_move"),
+        "move_rate": calibration.get("move_rate"),
         "base_rate": calibration.get("base_rate"),
         "horizon": calibration.get("horizon"),
+        # 中性带倍数，0 或缺失表示这是引入中性带之前的旧表（prob_up 为无条件概率）
+        "deadzone_atr": calibration.get("deadzone_atr") or 0.0,
         # 训练中途建的表随时会被更好的公式顶掉，跑满训练后才是最终版
         "is_final": bool(calibration.get("is_final")),
     }
