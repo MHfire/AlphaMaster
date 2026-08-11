@@ -151,6 +151,9 @@ class WatchTask:
     # 「有效波动条件下」的概率（取决于策略训练时有没有开中性带）
     move_rate: float | None = None
     conditional: bool = False
+    # 因子是否进入训练时会表态的极端区间；未进入时一律观望（旧校准表恒为 True）
+    in_call_zone: bool = True
+    coverage: float | None = None
     horizon: int | None = None
     strength: float | None = None
     position: float | None = None
@@ -183,6 +186,8 @@ class WatchTask:
             "prob_reliable": self.prob_reliable,
             "move_rate": self.move_rate,
             "conditional": self.conditional,
+            "in_call_zone": self.in_call_zone,
+            "coverage": self.coverage,
             "horizon": self.horizon,
             "has_calibration": self.calibration is not None,
             "strength": self.strength,
@@ -417,6 +422,8 @@ class RealtimeManager:
                 task.prob_reliable = bool(result.get("prob_reliable"))
                 task.move_rate = result.get("move_rate")
                 task.conditional = bool(result.get("conditional"))
+                task.in_call_zone = result.get("in_call_zone", True)
+                task.coverage = result.get("coverage")
                 task.horizon = result.get("horizon")
                 task.strength = result["strength"]
                 task.position = result["position"]
@@ -444,6 +451,8 @@ class RealtimeManager:
                             horizon=task.horizon,
                             move_rate=task.move_rate,
                             conditional=task.conditional,
+                            in_call_zone=task.in_call_zone,
+                            coverage=task.coverage,
                         )
                     except Exception:
                         pass

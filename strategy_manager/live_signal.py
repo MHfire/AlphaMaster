@@ -13,6 +13,14 @@
 是该档历史上真的走出有效波动的比例。两者必须一起看——prob_up 再高，若 move_rate
 很低也只说明「真动的时候多半往上，但通常不动」，此时强制观望（见 FORECAST_MIN_MOVE_RATE）。
 中性带引入前建的旧表没有这两个字段，按 move_rate=1 处理，行为与改动前一致。
+
+表态覆盖率闸门（2026-08-11）：训练时只在因子越过分布两端切点时才表态，中间一律
+弃权，命中率也只在表态样本上计分。实时端必须照做——因子落在校准表的
+edge_lo ~ edge_hi 之间就不给方向，否则模型按「只在极端档说话」优化、上线却对每根
+bar 都表态，报出来的概率不是训练时兑现过的那个。这也修掉了旧行为的一个坑：
+strength = |prob_up-0.5|*2 只要超过 MIN_TRADE_EXPOSURE=0.05 就给方向，即 prob_up
+偏离 0.5 仅 2.5 个百分点就开口，等于几乎从不观望（「上涨 47%」被显示成预期下跌
+就是这么来的）。旧校准表没有 edge_lo 字段时跳过该闸门，行为与改动前一致。
 """
 from __future__ import annotations
 
@@ -57,6 +65,23 @@ def _min_move_rate() -> float:
         ))
     except Exception:  # noqa: BLE001
         return _DEFAULT_MIN_MOVE_RATE
+
+
+def _call_zone(calibration: dict, value: float) -> tuple[float | None, bool]:
+    """因子值是否进入「可以表态」的极端区间。
+
+    edge_lo / edge_hi 是训练时的弃权切点（见 forecast_eval.build_calibration_table）。
+    判据 edge_lo < value < edge_hi 即弃权区，恰好是训练侧
+    MT5Backtest._coverage_cuts 里 (f <= lo) 与 (f >= hi) 两个掩码的补集。
+
+    两个切点相等意味着不弃权（coverage >= 1 或因子取值大量重复）。旧校准表没有
+    这两个字段，返回 (None, True) 让调用方跳过闸门，行为与改动前一致。
+    """
+    lo, hi = calibration.get("edge_lo"), calibration.get("edge_hi")
+    if lo is None or hi is None:
+        return None, True
+    cov = calibration.get("coverage")
+    return cov, not (float(lo) < value < float(hi))
 
 
 def _min_bars() -> int:
@@ -113,7 +138,8 @@ def evaluate_signal(
 
     Returns:
         dict：state / direction / prob_up / prob_samples / prob_reliable / horizon /
-        strength / position / factor_value / bars_used / message
+        strength / position / factor_value / in_call_zone / coverage / bars_used /
+        message
     """
     close = raw_dict.get("close")
     if close is None or close.ndim != 2:
@@ -176,6 +202,7 @@ def evaluate_signal(
     prob_samples = int(b["n_move"]) if b else 0
     move_rate = float(b["move_rate"]) if b else None
     move_thr = _min_move_rate()
+    coverage, in_call_zone = _call_zone(cal, factor_last)
     note = ""
 
     if prob_up is not None:
@@ -183,7 +210,13 @@ def evaluate_signal(
         # 这样 prob=0.5 → 0，prob=1.0 或 0.0 → 1，与旧的 strength 量纲一致。
         edge = prob_up - 0.5
         strength = min(1.0, abs(edge) * 2.0)
-        if move_rate is not None and move_rate < move_thr:
+        if not in_call_zone:
+            # 覆盖率闸门：因子没进入极端区间。训练时这段样本一律弃权、从不计分，
+            # 历史上它们的涨跌也接近随机，此处给方向等于用没验证过的口径下判断。
+            direction = DIR_FLAT
+            note = (f"因子未进入极端区间（训练只在最极端的 {coverage:.0%} 样本上"
+                    f"表态），这一段历史上涨跌接近随机，先观望")
+        elif move_rate is not None and move_rate < move_thr:
             # 低波动闸门：这一档历史上多数时候原地不动，prob_up 是「真动时」的
             # 条件概率，此时给方向等于让人去赌一个大概率不会发生的行情。
             direction = DIR_FLAT
@@ -213,6 +246,9 @@ def evaluate_signal(
         # 该档历史上真的走出有效波动的比例；旧校准表按 1.0 处理
         "move_rate": round(move_rate, 4) if move_rate is not None else None,
         "move_threshold": move_thr,
+        # 因子是否进入训练时会表态的极端区间；旧校准表无此概念，恒为 True
+        "in_call_zone": in_call_zone,
+        "coverage": coverage,
         # prob_up 是不是「有效波动条件下」的概率，决定前端怎么措辞
         "conditional": bool(cal.get("deadzone_atr")),
         "horizon": int(cal.get("horizon") or 0) or None,

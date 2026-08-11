@@ -135,6 +135,9 @@ def _calibration_summary(calibration: Any) -> dict[str, Any] | None:
         "horizon": calibration.get("horizon"),
         # 中性带倍数，0 或缺失表示这是引入中性带之前的旧表（prob_up 为无条件概率）
         "deadzone_atr": calibration.get("deadzone_atr") or 0.0,
+        # 表态覆盖率：实时端只在因子落进两端各 coverage/2 时才给方向。
+        # 缺失表示这是引入弃权之前的旧表，实时端对每根 bar 都会表态。
+        "coverage": calibration.get("coverage"),
         # 训练中途建的表随时会被更好的公式顶掉，跑满训练后才是最终版
         "is_final": bool(calibration.get("is_final")),
     }

@@ -6,7 +6,7 @@ model_core/forecast_eval.py — 纯预测模式的「体检报告」
 
 六组统计，全部只在 walk-forward 的**验证段**上计算：
 
-1. 命中率     —— 整体/看涨/看跌，附「永远猜多数方向」基线与显著性 p 值
+1. 命中率     —— 全覆盖与弃权两套口径，附 0.5 基线与显著性 p 值
 2. IC 衰减    —— horizon = 1/3/5/10/20 的 IC，以及按月滚动的 IC 序列
 3. 分层测试   —— 因子值分十档，每档未来平均收益 + 单调性（最关键的一项）
 4. 概率校准   —— 每档历史上涨频率，即「因子值 → 上涨概率」的映射表
@@ -22,6 +22,13 @@ model_core/forecast_eval.py — 纯预测模式的「体检报告」
 也不算跌，一律排除在上述统计之外。因此本模块产出的 prob_up 是**条件概率**——
 「在确实走出有效波动的前提下上涨的概率」，必须与同档的 move_rate（该档历史上
 真的走出有效波动的比例）一起解读，单看 prob_up 会高估可操作性。
+
+表态覆盖率 / 弃权（2026-08-11）：信号只集中在因子分布两端，中间几档的涨跌接近
+随机，因此训练与实时都只在因子越过 FORECAST_COVERAGE 分位切点时才给方向。
+命中率因此有两套：balanced 是对每根 bar 都表态的旧口径，balanced_cond 是弃权
+口径——后者才是训练目标优化的量，也是实时端真实的行为。校准表另出 edge_lo /
+edge_hi 供实时端做同样的判断。注意它与中性带性质不同：中性带按「未来振幅够不
+够」筛，用了未来信息只能训练时用；覆盖率按「因子够不够极端」筛，实时可照搬。
 """
 
 from __future__ import annotations
@@ -56,6 +63,7 @@ def build_calibration_table(
     future_ret: Tensor,
     n_bins: int = DEFAULT_N_BINS,
     mask: Tensor | None = None,
+    coverage: float | None = None,
 ) -> dict:
     """把因子值等频切成 n_bins 档，统计每档历史上涨频率与有效波动比例。
 
@@ -69,16 +77,23 @@ def build_calibration_table(
         另给 move_rate =「该档内走出有效波动的比例」。两者相乘才是「涨且走得动」
         的无条件概率，实时端据此拦掉静盘档位。
 
+    另出 edge_lo / edge_hi：训练时只在因子落进分布两端各 coverage/2 时才表态
+    （见 MT5Backtest._hit_rate），这两个数就是那两个切点。实时端拿它们做同样的
+    弃权判断，训练与上线的开口口径才一致——否则模型按「只在极端档说话」优化，
+    上线却对每根 bar 都给方向，报出来的概率不再是训练时兑现过的那个。
+    与分档边界同理，切点取自**全体**样本。
+
     Args:
         factor_vals: 一维因子值。
         future_ret:  与之同下标对齐的未来 H 根 bar 收益。
         n_bins:      档位数。
         mask:        与之同下标对齐的有效波动掩码；None 表示全部计入。
+        coverage:    表态覆盖率；None 表示读 ModelConfig.FORECAST_COVERAGE。
 
     Returns:
         {"n_bins", "edges", "bins": [{lo, hi, prob_up, n, n_move, move_rate,
-         mean_ret}], "n_samples", "n_move", "move_rate", "base_rate"}；
-        样本不足时 bins 为空。
+         mean_ret}], "n_samples", "n_move", "move_rate", "base_rate",
+         "coverage", "edge_lo", "edge_hi"}；样本不足时 bins 为空。
     """
     x = factor_vals.flatten().float()
     y = future_ret.flatten().float()
@@ -90,12 +105,18 @@ def build_calibration_table(
     else:
         m = mask.flatten().bool()[:n]
 
+    cov = (
+        float(getattr(ModelConfig, "FORECAST_COVERAGE", 1.0))
+        if coverage is None else float(coverage)
+    )
+
     finite = torch.isfinite(x) & torch.isfinite(y)
     x, y, m = x[finite], y[finite], m[finite]
     if x.numel() < n_bins * 2:
         return {"n_bins": n_bins, "edges": [], "bins": [],
                 "n_samples": int(x.numel()), "n_move": int(m.sum().item()),
-                "move_rate": 0.0, "base_rate": 0.0}
+                "move_rate": 0.0, "base_rate": 0.0,
+                "coverage": cov, "edge_lo": None, "edge_hi": None}
 
     qs = torch.linspace(0, 1, n_bins + 1, dtype=x.dtype)[1:-1]
     edges = torch.quantile(x, qs)
@@ -126,6 +147,7 @@ def build_calibration_table(
         })
 
     n_move_total = int(m.sum().item())
+    edge_lo, edge_hi = MT5Backtest._coverage_edges(x, cov)
     return {
         "n_bins": len(bins),
         "edges": [float(v) for v in edges.tolist()],
@@ -136,6 +158,11 @@ def build_calibration_table(
         "base_rate": (
             float((y[m] > 0).float().mean().item()) if n_move_total else 0.0
         ),
+        # 实时端的弃权边界：edge_lo < 因子值 < edge_hi 时不给方向。
+        # 两者相等（coverage>=1 或因子取值大量重复）意味着不弃权。
+        "coverage": cov,
+        "edge_lo": edge_lo,
+        "edge_hi": edge_hi,
     }
 
 
@@ -249,15 +276,29 @@ def _hit_stats(
     factor: Tensor, ret: Tensor, thresholds: list[float],
     slices: list[tuple[int, int]], horizon: int,
     mask: Tensor | None = None,
+    edges: list[tuple[float, float]] | None = None,
+    coverage: float = 1.0,
 ) -> dict:
-    """命中率：整体 / 看涨 / 看跌，含基线与显著性。
+    """命中率：全覆盖口径与弃权口径两套，含基线与显著性。
 
-    看涨/看跌由「因子值是否高于该折训练段的中位数」决定。用训练段阈值而不是
-    验证段自己的中位数，否则相当于用答案的分布来定义问题。
+    看涨/看跌一律由该折**训练段**的因子分布定切点，再应用到验证段。用训练段
+    阈值而不是验证段自己的分位数，否则相当于用答案的分布来定义问题；这也正是
+    实时端的处境——拿历史建好的边界去判断新到的因子值。
 
-    主指标是**平衡准确率**（涨样本命中率与跌样本命中率的均值），基线固定 0.5。
-    整体命中率也一并给出，但它会被涨跌样本不平衡带偏：H=5 时约六成窗口是跌的，
-    「永远猜跌」整体命中率就有 58%，拿它当基线会把有效因子误判成无效。
+    两套口径：
+      - balanced：全覆盖，对验证段每根 bar 都表态（阈值取训练段中位数）。
+      - balanced_cond：弃权，只在因子越过训练段的 coverage 分位切点时才表态，
+        中间不表态。这是训练目标实际优化的量（见 MT5Backtest._hit_rate），也是
+        实时端实际的行为。
+
+    两者都用**平衡口径**（两个方向各取一半），基线固定 0.5：全覆盖用涨/跌样本
+    上的召回率，弃权用两个方向的精确率，无预测力时都恰好 0.5。不用整体命中率
+    是因为它会被涨跌样本不平衡带偏——H=10 时约六成窗口是跌的，「永远猜跌」
+    整体命中率就有 58%，拿它当基线会把有效因子误判成无效。
+
+    coverage_actual 是弃权口径下真正表态的样本占比。它显著偏离 coverage 就说明
+    因子在漂移：训练段定的切点套到验证段上不再是那个分位数（600028 日线实测
+    各折看涨判定占比在 29%~85% 之间横跳）。
 
     传入 mask 后只统计走出有效波动的样本，n_samples 也随之变成过滤后的数量；
     被剔除的比例单独记在 move_rate 里。
@@ -266,18 +307,25 @@ def _hit_stats(
     n_all = n_call_up = n_call_down = 0
     n_up = n_down = 0
     n_total = 0
+    # 弃权口径：只累计「表态了」的样本
+    c_up_hit = c_dn_hit = c_up = c_dn = 0
 
-    for (lo, hi), thr in zip(slices, thresholds):
+    edge_list = edges or [(t, t) for t in thresholds]
+    for (lo, hi), thr, (e_lo, e_hi) in zip(slices, thresholds, edge_list):
         f = factor[lo:hi]
         r = ret[lo:hi]
         if f.numel() == 0:
             continue
         pred_up = f > thr
         actual_up = r > 0
+        sel_dn, sel_up = f <= e_lo, f >= e_hi
+        if e_lo >= e_hi:                       # 切点重合＝不弃权
+            sel_dn, sel_up = f <= e_lo, f > e_hi
         n_total += int(f.numel())
         if mask is not None:
             m = mask[lo:hi].bool()
             pred_up, actual_up = pred_up[m], actual_up[m]
+            sel_dn, sel_up = sel_dn[m], sel_up[m]
             if pred_up.numel() == 0:
                 continue
 
@@ -290,6 +338,11 @@ def _hit_stats(
         tp += int((pred_up & actual_up).sum().item())
         tn += int((~pred_up & ~actual_up).sum().item())
 
+        c_up += int(sel_up.sum().item())
+        c_dn += int(sel_dn.sum().item())
+        c_up_hit += int((sel_up & actual_up).sum().item())
+        c_dn_hit += int((sel_dn & ~actual_up).sum().item())
+
     if n_all == 0 or n_up == 0 or n_down == 0:
         return {"n_samples": n_all, "n_total": n_total,
                 "move_rate": round(n_all / max(1, n_total), 4)}
@@ -298,7 +351,7 @@ def _hit_stats(
     tnr = tn / n_down
     balanced = 0.5 * (tpr + tnr)
 
-    return {
+    out = {
         "n_samples": n_all,
         # 验证段总样本与其中走出有效波动的比例：命中率只在后者上评判
         "n_total": n_total,
@@ -315,7 +368,23 @@ def _hit_stats(
         "long_calls": n_call_up,
         "short_calls": n_call_down,
         "p_value": round(_balanced_p_value(balanced, n_up, n_down, horizon), 6),
+        "coverage": round(coverage, 4),
+        "n_calls": c_up + c_dn,
+        "coverage_actual": round((c_up + c_dn) / n_all, 4),
     }
+    if c_up and c_dn:
+        acc_up, acc_dn = c_up_hit / c_up, c_dn_hit / c_dn
+        cond = 0.5 * (acc_up + acc_dn)
+        out.update({
+            "balanced_cond": round(cond, 4),
+            "edge_cond": round(cond - 0.5, 4),
+            "acc_on_long_call": round(acc_up, 4),
+            "acc_on_short_call": round(acc_dn, 4),
+            "p_value_cond": round(
+                _balanced_p_value(cond, c_up, c_dn, horizon), 6
+            ),
+        })
+    return out
 
 
 def _atr_pct(raw2d: dict | None) -> Tensor | None:
@@ -584,6 +653,7 @@ def evaluate_symbol(
     gap: int | None = None,
     n_bins: int = DEFAULT_N_BINS,
     bars: dict | None = None,
+    coverage: float | None = None,
 ) -> dict:
     """对单个品种做预测体检。
 
@@ -596,12 +666,17 @@ def evaluate_symbol(
         bars:    含 "high"/"low"/"close" 的一维序列字典，用于算 ATR 中性带与
                  波动分组。省略时退回不设中性带的旧口径（此时 prob_up 是无条件
                  概率，move_rate 恒为 1）。
+        coverage: 表态覆盖率，默认取 ModelConfig.FORECAST_COVERAGE。
 
     Returns:
         统计字典，所有数值均只在验证段上得出。
     """
     H = int(horizon or ModelConfig.TARGET_HORIZON)
     gap = int(gap if gap is not None else getattr(ModelConfig, "WF_GAP", 20))
+    cov = float(
+        coverage if coverage is not None
+        else getattr(ModelConfig, "FORECAST_COVERAGE", 1.0)
+    )
     T = int(factor.numel())
 
     target = MT5DataManager._compute_target_ret(opens.unsqueeze(0), horizon=H)[0]
@@ -616,9 +691,11 @@ def evaluate_symbol(
     if not slices:
         return {"n_samples": 0, "error": "验证段为空，数据太短"}
 
-    # 每折的阈值/分箱边界都取自该折训练段
+    # 每折的阈值/分箱边界/弃权切点都取自该折训练段，再套到验证段上——这正是
+    # 实时端的处境：拿历史建好的边界去判断新到的因子值。
     thresholds: list[float] = []
     edge_list: list[Tensor] = []
+    cov_cuts: list[tuple[float, float]] = []
     for f in folds[:len(slices)]:
         tr = factor[f["train_start"]:min(f["train_end"], valid_end)]
         if tr.numel() < n_bins * 2:
@@ -626,6 +703,7 @@ def evaluate_symbol(
         thresholds.append(float(tr.median().item()))
         qs = torch.linspace(0, 1, n_bins + 1, dtype=tr.dtype)[1:-1]
         edge_list.append(torch.unique(torch.quantile(tr, qs)))
+        cov_cuts.append(MT5Backtest._coverage_edges(tr, cov))
 
     f_val = torch.cat([factor[lo:hi] for lo, hi in slices])
     r_val = torch.cat([target[lo:hi] for lo, hi in slices])
@@ -665,7 +743,10 @@ def evaluate_symbol(
             float(getattr(ModelConfig, "FORECAST_DEADZONE_ATR", 0.0))
             if move is not None else 0.0
         ),
-        "hit": _hit_stats(factor, target, thresholds, slices, H, move),
+        "coverage": cov,
+        "hit": _hit_stats(
+            factor, target, thresholds, slices, H, move, cov_cuts, cov
+        ),
         "ic": round(MT5Backtest._pearson(f_ic, r_ic), 4),
         "ic_stability": round(
             MT5Backtest._forecast_ic_stability(
@@ -675,7 +756,7 @@ def evaluate_symbol(
         "ic_decay": _ic_decay(factor, opens, slices, horizons, raw2d),
         "ic_monthly": _ic_monthly(factor, target, times, slices, move),
         "deciles": _decile_stats(f_val, r_val, bin_edges, m_val),
-        "calibration": build_calibration_table(f_val, r_val, n_bins, m_val),
+        "calibration": build_calibration_table(f_val, r_val, n_bins, m_val, cov),
         "regimes": _regime_stats(f_val, r_val, trail_val, regime_thr, m_val),
         "vol_regimes": _vol_regime_stats(f_val, r_val, atr_val, m_val),
     }
@@ -707,6 +788,11 @@ def evaluate_forecast(
         "deadzone_atr": (
             float(getattr(ModelConfig, "FORECAST_DEADZONE_ATR", 0.0))
             if has_ohlc else 0.0
+        ),
+        "coverage": float(
+            kwargs.get("coverage")
+            if kwargs.get("coverage") is not None
+            else getattr(ModelConfig, "FORECAST_COVERAGE", 1.0)
         ),
         "symbols": {},
     }

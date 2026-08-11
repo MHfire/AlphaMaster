@@ -1458,16 +1458,22 @@ function renderForecastSummary(report) {
     ? sparklineSVG(d.ic_decay.map((x) => x.ic), { color: "#5eead4", fillRGB: "94, 234, 212" })
     : "";
 
-  const edge = Number(hit.edge);
-  const sig15 = Number(hit.p_value) < 0.05;
+  // 主指标是弃权口径：训练目标优化的是它，实时端也只在极端区间才开口。
+  // 旧报告没有这几个字段，退回全覆盖口径显示。
+  const hasCond = hit.balanced_cond != null;
+  const bal = numOrNaN(hasCond ? hit.balanced_cond : hit.balanced);
+  const edge = Number(hasCond ? hit.edge_cond : hit.edge);
+  const pv = Number(hasCond ? hit.p_value_cond : hit.p_value);
+  const sig15 = pv < 0.05;
   const cards = [
-    { label: "平衡命中率", raw: Number(hit.balanced), fmt: "pctPlain", cls: edge >= 0 ? "pos" : "neg" },
+    { label: hasCond ? "命中率(表态时)" : "平衡命中率", raw: bal, fmt: "pctPlain", cls: edge >= 0 ? "pos" : "neg" },
     { label: "超出瞎猜", raw: edge, fmt: "pct", cls: edge >= 0 ? "pos" : "neg" },
+    { label: "开口率", raw: numOrNaN(hit.coverage_actual), fmt: "pctPlain", cls: "" },
+    { label: "全覆盖命中", raw: numOrNaN(hit.balanced), fmt: "pctPlain", cls: "" },
     { label: "IC", raw: Number(d.ic), fmt: "ic", cls: "accent", spark: decaySpark },
     { label: "分层单调性", raw: mono, fmt: "ratio", cls: "accent", spark: decileSpark },
-    { label: "有效样本", raw: Number(hit.n_samples), fmt: "int", cls: "" },
-    { label: "有效波动占比", raw: numOrNaN(hit.move_rate), fmt: "pctPlain", cls: "" },
-    { label: "p 值", raw: Number(hit.p_value), fmt: "pval", cls: sig15 ? "pos" : "neg" },
+    { label: "表态样本", raw: numOrNaN(hasCond ? hit.n_calls : hit.n_samples), fmt: "int", cls: "" },
+    { label: "p 值", raw: pv, fmt: "pval", cls: sig15 ? "pos" : "neg" },
   ];
 
   // 签名守卫：数值/焦点未变则不重建，避免每次轮询重播动画
@@ -1495,8 +1501,10 @@ function renderForecastSummary(report) {
 
   if ($("btPortfolioHint")) {
     const H = report.horizon || d.horizon;
+    const cov = numOrNaN(d.coverage);
+    const covTxt = Number.isFinite(cov) && cov < 1 ? ` · 只在最极端的 ${(cov * 100).toFixed(0)}% 样本上表态` : "";
     $("btPortfolioHint").textContent = focus
-      ? `${focus} · 预测未来 ${H} 根 bar · 仅验证段`
+      ? `${focus} · 预测未来 ${H} 根 bar · 仅验证段${covTxt}`
       : "预测准确度";
   }
 }
@@ -1506,7 +1514,7 @@ function renderForecastTable(symbols) {
   if (!tbody) return;
   const rows = Object.entries(symbols || {});
   if (!rows.length) {
-    tbody.innerHTML = '<tr class="empty-row"><td colspan="7">暂无体检结果</td></tr>';
+    tbody.innerHTML = '<tr class="empty-row"><td colspan="8">暂无体检结果</td></tr>';
     if ($("btTableHint")) $("btTableHint").textContent = "—";
     return;
   }
@@ -1515,20 +1523,24 @@ function renderForecastTable(symbols) {
     .map(([sym, d]) => {
       const hit = d.hit || {};
       if (!hit.baseline) {
-        return `<tr><td class="sym-cell">${sym}</td><td colspan="6">样本不足，无法评估</td></tr>`;
+        return `<tr><td class="sym-cell">${sym}</td><td colspan="7">样本不足，无法评估</td></tr>`;
       }
-      const edge = Number(hit.edge);
+      const hasCond = hit.balanced_cond != null;
+      const bal = numOrNaN(hasCond ? hit.balanced_cond : hit.balanced);
+      const edge = Number(hasCond ? hit.edge_cond : hit.edge);
+      const p = Number(hasCond ? hit.p_value_cond : hit.p_value);
       const ic = Number(d.ic);
       const mono = numOrNaN(d.deciles?.monotonicity);
-      const p = Number(hit.p_value);
       const mr = numOrNaN(hit.move_rate);
+      const cov = numOrNaN(hit.coverage_actual);
       return `
       <tr>
         <td class="sym-cell">${sym}</td>
         <td>${Number(hit.n_samples).toLocaleString()}${
           Number.isFinite(mr) && mr < 1 ? ` <span class="dim">(${(mr * 100).toFixed(0)}%)</span>` : ""
         }</td>
-        <td class="${edge >= 0 ? "pos" : "neg"}">${(Number(hit.balanced) * 100).toFixed(2)}%</td>
+        <td>${Number.isFinite(cov) ? (cov * 100).toFixed(0) + "%" : "—"}</td>
+        <td class="${edge >= 0 ? "pos" : "neg"}">${Number.isFinite(bal) ? (bal * 100).toFixed(2) + "%" : "—"}</td>
         <td class="${edge >= 0 ? "pos" : "neg"}">${fmtPct(edge)}</td>
         <td class="${ic >= 0 ? "pos" : "neg"}">${ic.toFixed(4)}</td>
         <td>${Number.isFinite(mono) ? mono.toFixed(3) : "—"}</td>
@@ -1947,6 +1959,9 @@ function rtSizePlain(strength, direction) {
  * 启用有效波动中性带的策略（conditional=true），上涨概率是**条件概率**：只在未来
  * 确实走出足够振幅的样本里统计。所以必须同时报「有效波动」比例，否则「上涨 60%」
  * 会被读成可以下手，而实际上这一档可能十次有七次原地不动。
+ *
+ * 因子没进极端区间（in_call_zone=false）时直接显示「观望」而不报方向：训练时这段
+ * 样本一律弃权、从不计分，把「上涨 47%」渲染成预期下跌是在报一个从没验证过的判断。
  */
 function rtConfidence(w) {
   if (w.state !== "ok") return { head: "—", sub: "" };
@@ -1960,6 +1975,21 @@ function rtConfidence(w) {
   const n = Number(w.prob_samples) || 0;
   const span = w.horizon ? `未来 ${w.horizon} 根` : "未来";
   const rate = w.move_rate == null ? null : Number(w.move_rate);
+  const cov = w.coverage == null ? null : Number(w.coverage);
+
+  // 因子没进极端区间：训练时这段样本一律弃权、从不计分，概率是外推出来的，
+  // 别把它显示成一个可以下手的方向。
+  if (w.in_call_zone === false) {
+    return {
+      head: "观望",
+      sub: `${span} · 因子未进极端区${cov == null ? "" : `（只在最极端 ${(cov * 100).toFixed(0)}% 表态）`}`,
+      tip:
+        `训练只在因子最极端的 ${cov == null ? "一小部分" : (cov * 100).toFixed(0) + "%"} 样本上评判对错，` +
+        `当前因子落在中间区间——历史上这一段的涨跌接近随机，参考价值很低。` +
+        `（这一档的历史上涨频率是 ${pct}，仅供参考，不构成方向。）`,
+      weak: true,
+    };
+  }
 
   const parts = [span];
   if (w.conditional && rate != null) {

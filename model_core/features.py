@@ -256,6 +256,14 @@ class MT5FeatureEngineer:
         # T < 2*w_full：精确递推（严格因果 O(N·T)）；
         # T >= 2*w_full：向量化卷积近似，首值填充，max|Δ| < 1e-4。
         # 固定阈值 2*w_full 确保不同长度序列超阈值后行为一致。
+        #
+        # TODO(train-serve skew): 这个按 T 的分叉正是 ops.py 当年 P1-10 想消除的
+        # 问题——同一 span 下短序列走递推、长序列走卷积，两者相差约 1e-6（相对），
+        # 会经 MACD_HIST/PPO/TRIX_15/EMA_RATIO_12_26/SAR_DIST/KELTNER_POS_20 传播。
+        # 生产路径目前不触发：w_full 最大 346（span=50），2*w_full=692 小于实盘
+        # 要求的 800 根（live_signal._min_bars），训练与实盘都落在卷积分支；只有
+        # 测试和短回测会走到递推分支。ops.py 的同名函数已改为无分支的纯卷积，
+        # 此处保持原样以免改动全部 65 个特征的取值、令历史策略分数不可比。
         if T < 2 * w_full:
             out = torch.zeros_like(x)
             out[:, 0] = x[:, 0]

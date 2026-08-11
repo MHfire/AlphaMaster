@@ -366,10 +366,12 @@ def run_forecast(vm, feat, raw_dict, syms, symbol_formulas, output_dir: str):
     print("  预测体检报告")
     print(f"{'='*62}")
     dz = float(report.get("deadzone_atr") or 0.0)
-    head = (f"{'品种':12s} {'有效样本':>9} {'有效波动':>9} {'平衡命中':>9} {'超额':>8} "
-            f"{'涨命中':>8} {'跌命中':>8} {'IC':>8} {'单调性':>8} {'p值':>9}")
+    cov = float(report.get("coverage") or 1.0)
+    head = (f"{'品种':12s} {'有效样本':>9} {'有效波动':>9} {'开口率':>8} {'表态命中':>9} "
+            f"{'超额':>8} {'说涨准':>8} {'说跌准':>8} {'全覆盖':>8} {'IC':>8} "
+            f"{'单调性':>8} {'p值':>9}")
     print(f"  {head}")
-    print(f"  {'─'*100}")
+    print(f"  {'─'*118}")
     for sym in used_syms:
         s = report["symbols"][sym]
         hit = s.get("hit") or {}
@@ -378,16 +380,26 @@ def run_forecast(vm, feat, raw_dict, syms, symbol_formulas, output_dir: str):
             continue
         mono = s["deciles"].get("monotonicity")
         mono_s = f"{mono:+8.3f}" if mono is not None else f"{'—':>8}"
+        # 弃权口径缺失（旧报告或单侧样本不足）时退回全覆盖口径
+        has_cond = hit.get("balanced_cond") is not None
+        bal = hit["balanced_cond"] if has_cond else hit["balanced"]
+        edge = hit["edge_cond"] if has_cond else hit["edge"]
+        pval = hit["p_value_cond"] if has_cond else hit["p_value"]
+        def _pct(v: float | None) -> str:
+            return f"{v:8.2%}" if v is not None else f"{'—':>8}"
+
         print(f"  {sym:12s} "
               f"{hit['n_samples']:9d} "
               f"{hit.get('move_rate', 1.0):9.1%} "
-              f"{hit['balanced']:9.2%} "
-              f"{hit['edge']:+8.2%} "
-              f"{hit['hit_on_up']:8.2%} "
-              f"{hit['hit_on_down']:8.2%} "
+              f"{hit.get('coverage_actual', 1.0):8.1%} "
+              f"{bal:9.2%} "
+              f"{edge:+8.2%} "
+              f"{_pct(hit.get('acc_on_long_call'))} "
+              f"{_pct(hit.get('acc_on_short_call'))} "
+              f"{hit['balanced']:8.2%} "
               f"{s['ic']:+8.4f} "
               f"{mono_s} "
-              f"{hit['p_value']:9.4f}")
+              f"{pval:9.4f}")
 
     print(f"\n  说明：")
     if dz > 0:
@@ -400,8 +412,22 @@ def run_forecast(vm, feat, raw_dict, syms, symbol_formulas, output_dir: str):
     else:
         print(f"    有效波动中性带未启用（FORECAST_DEADZONE_ATR=0），"
               f"全部样本参与统计。")
-    print(f"    平衡命中 = 涨样本命中率与跌样本命中率的均值，基线固定 50%。")
-    print(f"               不用整体命中率是因为涨跌样本不平衡——"
+    if cov < 1.0:
+        print(f"    开口率   = 因子进入分布两端（各 {cov/2:.0%}）从而给出方向的样本"
+              f"占比。中间一律弃权：")
+        print(f"               分十档看信号只在两头，中间几档的涨跌接近掷硬币，"
+              f"硬表态只会稀释精度。")
+        print(f"               实际开口率明显偏离 {cov:.0%} 说明因子在漂移——"
+              f"训练段定的切点套到")
+        print(f"               验证段上已经不是那个分位数了。")
+        print(f"    表态命中 = 只统计开口的样本：说涨时真涨的比例与说跌时真跌的比例"
+              f"各取一半。")
+        print(f"    全覆盖   = 假设对每根 bar 都硬表态的成绩，供对比；"
+              f"两者差距即弃权带来的增益。")
+    else:
+        print(f"    表态命中 = 涨样本命中率与跌样本命中率的均值"
+              f"（FORECAST_COVERAGE=1，未启用弃权）。")
+    print(f"               基线固定 50%：不用整体命中率是因为涨跌样本不平衡——"
           f"H={H} 下多数窗口是跌的，")
     print(f"               「永远猜跌」整体命中率就很高，那是样本结构不是预测力。")
     print(f"    单调性   = 因子值分十档后各档未来收益的秩相关，越接近 1 越可靠；")

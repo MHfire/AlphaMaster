@@ -32,10 +32,19 @@ _SECONDS_PER_YEAR = 365.25 * 86400.0
 # ── forecast 模式常量 ──────────────────────────────────────────────────
 # IC 0.10 是单因子的优秀水平，缩放后约等于 1.0，与其它评分项同量级。
 _FORECAST_IC_SCALE = 10.0
-# 命中率超基线 5 个百分点已经很强，缩放后约等于 1.0。
-_FORECAST_HIT_SCALE = 20.0
+# 20→10（2026-08-11）：命中率改成弃权口径后，超基线幅度从约 0.065 涨到约 0.16，
+# 沿用 20 会得到 3.2 顶死 ±3 的 clamp，命中率再提高也不再有梯度。取 10 后
+# 0.16 → 1.6，与 IC 0.18×10 = 1.8 同量级。
+_FORECAST_HIT_SCALE = 10.0
 # 统计量至少需要这么多根 bar 才有意义，否则相关系数噪声主导。
 _FORECAST_MIN_CHUNK_BARS = 30
+# 弃权后单侧（看涨/看跌）至少要这么多样本，否则精确率只是几次巧合。
+_FORECAST_MIN_CALL_SAMPLES = 20
+
+
+def _forecast_coverage() -> float:
+    """表态覆盖率，调用时读 ModelConfig 以支持热更新。"""
+    return float(getattr(ModelConfig, "FORECAST_COVERAGE", 1.0))
 
 
 def estimate_periods_per_year(times) -> int:
@@ -422,6 +431,7 @@ class MT5Backtest:
         val_start:   int,
         val_end:     int,
         mask:        Tensor | None = None,
+        coverage:    float | None = None,
     ) -> tuple[Tensor, Tensor]:
         """在指定训练/验证切片上计算组合多目标得分。
 
@@ -431,12 +441,12 @@ class MT5Backtest:
           - OOS Sortino > 0：乘以最多 1.2 奖励
 
         forecast 模式下不存在仓位与盈亏，门控改用验证段 IC 方向；mask 为有效波动
-        中性带，仅该模式使用，交易模式下忽略。
+        中性带、coverage 为表态覆盖率，两者仅该模式使用，交易模式下忽略。
         """
         if ModelConfig.REWARD_MODE == "forecast":
             return self._evaluate_fold_forecast(
                 factors, target_ret,
-                train_start, train_end, val_start, val_end, mask,
+                train_start, train_end, val_start, val_end, mask, coverage,
             )
 
         position = compute_target_positions_stateless(factors)  # neutral band
@@ -488,6 +498,7 @@ class MT5Backtest:
         val_start:   int,
         val_end:     int,
         mask:        Tensor | None = None,
+        coverage:    float | None = None,
     ) -> tuple[Tensor, Tensor]:
         """forecast 模式的 fold 评估。
 
@@ -500,12 +511,12 @@ class MT5Backtest:
         train_score = self._forecast_objective(
             factors[:, train_start:train_end],
             target_ret[:, train_start:train_end],
-            m_tr,
+            m_tr, coverage,
         )
         base_val = self._forecast_objective(
             factors[:, val_start:val_end],
             target_ret[:, val_start:val_end],
-            m_va,
+            m_va, coverage,
         )
 
         ic_train = self._forecast_ic(
@@ -682,50 +693,91 @@ class MT5Backtest:
         return float(max(-3.0, min(3.0, mean / (std + 1e-6))))
 
     @staticmethod
+    def _coverage_edges(f: Tensor, coverage: float) -> tuple[float, float]:
+        """按覆盖率求「看跌区上界 / 看涨区下界」两个切点。
+
+        取分布两端各 coverage/2。coverage >= 1 或因子取值大量重复导致两个分位点
+        重合时退回中位数，此时 lo == hi，弃权区为空——等价于对每根 bar 都表态。
+
+        切点取自传入的**完整**因子序列：实时时因子值可能落在任何位置，边界必须
+        覆盖完整取值域才能照搬到实时端（与 build_calibration_table 的分档边界
+        同口径）。实时端的弃权判据是 lo < value < hi，恰好是下面两个掩码的补集。
+        """
+        if 0.0 < coverage < 1.0:
+            q = torch.tensor(
+                [coverage / 2.0, 1.0 - coverage / 2.0],
+                dtype=f.dtype, device=f.device,
+            )
+            lo, hi = torch.quantile(f, q).tolist()
+            if lo < hi:
+                return float(lo), float(hi)
+        med = float(f.median())
+        return med, med
+
+    @staticmethod
+    def _coverage_cuts(f: Tensor, coverage: float) -> tuple[Tensor, Tensor]:
+        """按覆盖率切出「看跌区 / 看涨区」两个布尔掩码，中间是弃权区。"""
+        lo, hi = MT5Backtest._coverage_edges(f, coverage)
+        if lo >= hi:
+            return f <= lo, f > hi
+        return f <= lo, f >= hi
+
+    @staticmethod
     def _hit_rate(
-        factors: Tensor, target_ret: Tensor, mask: Tensor | None = None
+        factors: Tensor, target_ret: Tensor, mask: Tensor | None = None,
+        coverage: float | None = None,
     ) -> tuple[float, float, int]:
-        """方向命中率（平衡口径）与基线。
+        """方向命中率（弃权口径）与基线。
 
-        预测方向取「因子值是否高于本区间中位数」而非 factor > 0：因子经
-        StackVM 滚动归一化后零点没有绝对含义，中位数切分还能保证看涨/看跌
-        各占一半。
+        只在因子落进分布两端各 coverage/2 时才表态，中间一律弃权。命中率就是
+        「表态的样本里说对了多少」，两个方向的精确率各取一半：
 
-        命中率用**平衡准确率**——涨样本上的命中率与跌样本上的命中率各取一半，
-        而不是笼统的整体命中率。原因是涨跌样本天然不平衡：H=5 时约六成窗口
-        是跌的，「永远猜跌」整体命中率就有 58%，任何真因子都难以逾越，
-        命中率项会退化成一个恒定负分。平衡口径下任何常数预测都恰好 0.5，
-        所以基线固定是 0.5，与样本涨跌比无关。
+            acc_up = P(真涨 | 因子进入高位区)
+            acc_dn = P(真跌 | 因子进入低位区)
+            hit    = (acc_up + acc_dn) / 2
 
-        传入 mask 时只在走出有效波动的样本上评判。注意中位数阈值仍取自
-        **未过滤**的因子分布——「看涨还是看跌」是因子自身的属性，不该随答案的
-        筛选而变；只有统计对错的样本集合被收窄。
+        为什么要弃权：把因子分十档看，信号只在两端——600028 日线实测最低两档
+        上涨占比 0.369/0.400、最高两档 0.633/0.608，而中间六档在 0.51~0.58 之间
+        且不单调。强制对每根 bar 表态，等于让中间那 60% 的噪声占掉命中率一半的
+        分母，真实预测力被稀释（全覆盖 0.5655 vs 覆盖 20% 时 0.6548）。实时端
+        本来也只在极端档才有意义，训练目标不弃权就是训练与上线口径不一致。
+
+        基线仍严格是 0.5：无预测力时 acc_up = P(涨) = p、acc_dn = 1 - p，
+        平均恒为 0.5，与样本涨跌比无关，所以调用方 (hit - 0.5) 的写法不用变。
+
+        传入 mask 时只在走出有效波动的样本上判对错，但切点取自**未过滤**的
+        因子分布：当下并不知道未来会不会走出有效波动，边界必须能照搬到实时端。
+
+        Args:
+            coverage: 表态覆盖率，None 表示读 ModelConfig.FORECAST_COVERAGE。
 
         Returns:
-            (平衡准确率, 基线 0.5, 样本数)，样本不足时返回 (0, 0, 0)。
+            (平衡精确率, 基线 0.5, 表态样本数)，样本不足时返回 (0, 0, 0)。
         """
+        cov = _forecast_coverage() if coverage is None else float(coverage)
         accs: list[float] = []
         total = 0
         for n in range(factors.shape[0]):
             f = factors[n]
-            r = target_ret[n]
             if f.numel() < _FORECAST_MIN_CHUNK_BARS:
                 continue
-            pred_up = f > f.median()
-            actual_up = r > 0
+
+            sel_dn, sel_up = MT5Backtest._coverage_cuts(f, cov)
             if mask is not None:
                 m = mask[n].bool()
-                pred_up, actual_up = pred_up[m], actual_up[m]
-            if pred_up.numel() < _FORECAST_MIN_CHUNK_BARS:
+                sel_dn, sel_up = sel_dn & m, sel_up & m
+
+            n_dn = int(sel_dn.sum().item())
+            n_up = int(sel_up.sum().item())
+            # 单侧样本太少时那个精确率只是几次巧合，整只品种一并跳过
+            if min(n_dn, n_up) < _FORECAST_MIN_CALL_SAMPLES:
                 continue
-            n_up = int(actual_up.sum().item())
-            n_dn = int(actual_up.numel() - n_up)
-            if n_up == 0 or n_dn == 0:
-                continue
-            tpr = (pred_up & actual_up).sum().item() / n_up
-            tnr = ((~pred_up) & (~actual_up)).sum().item() / n_dn
-            accs.append(0.5 * (tpr + tnr))
-            total += int(pred_up.numel())
+
+            actual_up = target_ret[n] > 0
+            acc_dn = float((sel_dn & ~actual_up).sum().item()) / n_dn
+            acc_up = float((sel_up & actual_up).sum().item()) / n_up
+            accs.append(0.5 * (acc_dn + acc_up))
+            total += n_dn + n_up
 
         if not accs:
             return 0.0, 0.0, 0
@@ -761,7 +813,8 @@ class MT5Backtest:
 
     @staticmethod
     def _forecast_objective(
-        factors: Tensor, target_ret: Tensor, mask: Tensor | None = None
+        factors: Tensor, target_ret: Tensor, mask: Tensor | None = None,
+        coverage: float | None = None,
     ) -> Tensor:
         """纯预测评分：只看「未来 H 根更可能涨还是跌」预测得准不准。
 
@@ -772,19 +825,28 @@ class MT5Backtest:
         mask 是有效波动中性带（见 MT5DataManager._compute_move_mask）：未来振幅
         不足 k×ATR 的样本方向没有意义，四项指标一律不统计它们，否则搜索会把
         大量掷硬币样本上的偶然正确当成预测力。
+
+        2026-08-11 调权（0.35/0.25/0.25/0.15 → 0.30/0.15/0.40/0.15）：命中率
+        改成弃权口径后才真正代表「开口时准不准」，提为第一权重；IC 稳定性降到
+        0.15 是因为它是「分数虚涨」的主要来源——上一轮训练分数从 1.301 涨到
+        1.714 的过程里 ic_stability 从 -0.0985 走到 2.4400、单项贡献 +0.635，
+        而同期 ic_mean 几乎没动，命中率自然也不动。
+
+        注意 IC 仍在全部有效波动样本上算，不跟着弃权收窄：只在极端档算相关性
+        样本量太小，IC 会变成纯噪声，反而失去它作为「全局单调性」证据的作用。
         """
         ic = MT5Backtest._forecast_ic(factors, target_ret, mask)
         ic_stab = MT5Backtest._forecast_ic_stability(factors, target_ret, mask=mask)
-        hit, base, _ = MT5Backtest._hit_rate(factors, target_ret, mask)
+        hit, base, _ = MT5Backtest._hit_rate(factors, target_ret, mask, coverage)
         consist = MT5Backtest._forecast_consistency(factors, target_ret, mask)
 
         ic_score = max(-3.0, min(3.0, ic * _FORECAST_IC_SCALE))
         hit_score = max(-3.0, min(3.0, (hit - base) * _FORECAST_HIT_SCALE))
 
         score = (
-            0.35 * ic_score        # 因子与未来收益的相关性
-            + 0.25 * ic_stab       # 分段 IC 的稳定性（防止只在某段有效）
-            + 0.25 * hit_score     # 方向命中率超出「永远猜多数类」的部分
+            0.30 * ic_score        # 因子与未来收益的相关性
+            + 0.15 * ic_stab       # 分段 IC 的稳定性（防止只在某段有效）
+            + 0.40 * hit_score     # 表态时的方向精确率超出 0.5 基线的部分
             + 0.15 * consist       # 前后半段方向一致
         )
         return torch.tensor(score, dtype=torch.float32, device=factors.device)
@@ -929,17 +991,19 @@ class MT5Backtest:
         raw_dict:   dict,
         target_ret: Tensor,
         mask:       Tensor | None = None,
+        coverage:   float | None = None,
     ) -> tuple[Tensor, float]:
         """评估一组 Alpha 因子（含 OOS 80/20 门控）。
 
-        mask 为 forecast 模式的有效波动中性带，交易模式下忽略。
+        mask 为 forecast 模式的有效波动中性带、coverage 为表态覆盖率，
+        两者交易模式下忽略。
         """
         if ModelConfig.REWARD_MODE == "forecast":
             T = factors.shape[1]
             split = int(math.floor(T * 0.8))
             # 只取 val_score：它已经含了 OOS 门控，与交易模式下 score 的语义一致。
             _, score = self._evaluate_fold_forecast(
-                factors, target_ret, 0, split, split, T, mask
+                factors, target_ret, 0, split, split, T, mask, coverage
             )
             # 第二个返回值在交易模式下是 OOS 平均盈亏，预测模式换成验证段 IC，
             # 调用方只用于日志展示。

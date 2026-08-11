@@ -1023,7 +1023,8 @@ class AlphaEngine:
                             self._save_strategy_live()
                             cal_info = (
                                 f"概率表={self.calibration['n_bins']}档/"
-                                f"{self.calibration['n_samples']}样本 "
+                                f"{self.calibration['n_samples']}样本/"
+                                f"开口{self.calibration.get('coverage', 1.0):.0%} "
                                 if self.calibration else "概率表=建表失败 "
                             )
                             tqdm.write(
@@ -1357,6 +1358,10 @@ class AlphaEngine:
             is_final: 是否为跑满训练后的最终版本。训练中途建的表随时会被更好的公式
                       顶掉，用这个字段把两者区分开。
 
+        表里带出的 edge_lo / edge_hi 是实时端的弃权切点，必须和训练评分用的
+        FORECAST_COVERAGE 同源，否则模型按「只在极端档表态」优化、实时却按别的
+        标准开口。
+
         Returns:
             build_calibration_table 的结果，另附 horizon / n_folds / built_at /
             is_final；无数据或计算失败时返回 None。
@@ -1402,6 +1407,7 @@ class AlphaEngine:
                 torch.cat(xs), torch.cat(ys),
                 n_bins=DEFAULT_N_BINS,
                 mask=torch.cat(ms) if ms else None,
+                coverage=getattr(ModelConfig, "FORECAST_COVERAGE", 1.0),
             )
             if not table.get("bins"):
                 return None

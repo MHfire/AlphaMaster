@@ -17,6 +17,8 @@ model_core/ops.py -- 算子库（Operator_Library, R2）
 可变位置参数形式（`*operands`），注册层会跳过 arity 观测校验，从而避免对既有算子
 的 `ArityMismatchError` 误报。
 """
+import math
+
 import torch
 
 from .registry import OperatorSpec, Registry
@@ -131,32 +133,22 @@ def _ts_corr_10(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 # ── v3.0 新增算子 helper ─────────────────────────────────────────────
 
-def _ema(x: torch.Tensor, alpha: float) -> torch.Tensor:
-    """指数加权移动平均（因果）。alpha 越大越关注近期。"""
-    # 用递推实现太慢，用衰减权重卷积近似（窗口=20 足够）
-    w = min(20, x.shape[1])
-    weights = torch.tensor([alpha * (1 - alpha) ** i for i in range(w)],
-                           device=x.device, dtype=x.dtype)
-    weights = weights / weights.sum()
-    pad = torch.zeros(x.shape[0], w - 1, device=x.device, dtype=x.dtype)
-    xp = torch.cat([pad, x], dim=1)
-    return torch.nn.functional.unfold(xp.unsqueeze(1), (1, w)).squeeze(1) * 0  # placeholder
-    # 上面的 unfold 对 1D 不直接 work，改用简单循环近似
-
-
-def _ema_simple(x: torch.Tensor, span: int, exact: bool = False) -> torch.Tensor:
+def _ema_simple(x: torch.Tensor, span: int) -> torch.Tensor:
     """指数加权移动平均（因果），span 期。
 
-    P1-10 修复：统一使用 exact 递推路径，避免训练时 T 大走 vectorized 卷积近似、
-    实盘时 T 小走 exact 递推导致的 train-serve skew（虽然 max|Δ|<1e-4，但会
-    通过 MACD_HIST/PPO/TRIX_15/EMA_RATIO_12_26/TREND_STRENGTH_50/SUPERTREND_DIR/
-    SAR_DIST 等特征传播，在 tanh 阈值附近可能改变方向判定）。
+    因果卷积实现：alpha = 2/(span+1)，权重 alpha*(1-alpha)^k 截断到尾部权重
+    < 1e-6 的窗口 w（w 只由 span 决定，不依赖 T，因此严格因果）；左侧用首值
+    填充以匹配递推的初始条件 out[0] = x[0]。
 
-    实测 exact 递推在 N=1, T=10000 下耗时 < 5ms，性能损失可接受。
+    **不按 T 分支**：训练（T≈6000~25600）与实盘（T≥800）走同一条路径，
+    不存在 train-serve skew。这正是 P1-10 当初要解决的问题——它的做法是把
+    两条路径统一到逐时间步递推上，但递推在 Python 里是 O(T) 次解释器迭代，
+    实测 T=6066 需 300ms、T=25600 需 1038ms，是整个算子库里最慢的一个
+    （第二名 TS_CORR_10 仅 3.84ms），单条含 EMA 的公式其耗时四分之三都在这里。
+    改成卷积后同样只有一条路径，且降到 0.3~1.2ms，与递推的相对误差 < 1.2e-6。
 
     参数：
         span: EMA 周期
-        exact: 保留参数兼容性，无论取值均使用 exact 递推（统一路径）
     """
     alpha = 2.0 / (span + 1.0)
     N, T = x.shape
@@ -166,13 +158,14 @@ def _ema_simple(x: torch.Tensor, span: int, exact: bool = False) -> torch.Tensor
     if alpha >= 1.0:
         return x.clone()
 
-    # ── 统一使用 exact 递推路径（O(N·T) 顺序累积）──────────────────
-    # 消除 T < 2*w_full 与 T >= 2*w_full 的路径分叉，保证训练/实盘数值一致
-    out = torch.zeros_like(x)
-    out[:, 0] = x[:, 0]
-    for t in range(1, T):
-        out[:, t] = alpha * x[:, t] + (1 - alpha) * out[:, t - 1]
-    return out
+    # 尾部权重 (1-alpha)^w < 1e-6 时截断；EMA_5 → w=35，EMA_20 → w=139
+    w = max(1, math.ceil(-math.log(1e-6) / (-math.log(1.0 - alpha))))
+    powers = torch.arange(w - 1, -1, -1, dtype=x.dtype, device=x.device)
+    weights = alpha * ((1.0 - alpha) ** powers)
+
+    first = x[:, :1].expand(N, w - 1)          # 首值填充 ≡ 递推的 out[0]=x[0]
+    xp = torch.cat([first, x], dim=1)
+    return (xp.unfold(1, w, 1) * weights).sum(dim=-1)
 
 
 def _ts_quantile(x: torch.Tensor, d: int) -> torch.Tensor:
