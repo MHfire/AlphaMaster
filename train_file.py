@@ -48,6 +48,7 @@ def train_from_file(data_file: str, *, from_scratch: bool = False) -> AlphaEngin
     print(f"  周期: {timeframe}")
     print(f"  数据: 强制离线 Parquet（不连接 MT5）")
     print(f"  文件: {Path(data_file).resolve()}")
+    print(f"  奖励模式: {ModelConfig.REWARD_MODE}")
     print(f"  训练步数: {ModelConfig.TRAIN_STEPS}")
     print(f"  K线数: {info['bars']}")
     print(f"  模式: {'重新训练（从头）' if from_scratch else '自动续训'}")
@@ -228,8 +229,6 @@ def _save_strategy(engine: AlphaEngine, symbol: str, timeframe: str, data_file: 
 
 
 if __name__ == "__main__":
-    ModelConfig.REWARD_MODE = "ftmo"
-
     if "--data-file" not in sys.argv:
         print("用法: python train_file.py --data-file PATH\\TO\\SYMBOL_TF.parquet [--from-scratch]")
         print("示例: python train_file.py --data-file D:\\K线数据\\AAPL_H1.parquet")
