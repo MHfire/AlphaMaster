@@ -262,6 +262,10 @@ class ModelConfig:
     # 释放 GIL 的张量核算子太小，收益抵不过线程池 + 线程超订阅开销；串行下
     # 每个算子用满 intra-op 线程池反而最高效。故保持 False。
     # 串行回退路径复用 _eval_formula_task，逻辑与并行完全一致，仅执行方式不同。
+    # 下面两项只在 PARALLEL_EVAL=True 时被 engine._init_parallel_eval 读取，
+    # 而它仅由 AlphaEngine.__init__ 在该开关为真时调用。当前开关为 False，
+    # 所以这两项是死配置：改它们不会影响线程数。真正生效的是 engine.py 顶部
+    # 的 torch.set_num_threads（默认逻辑处理器数，可用 OMP_NUM_THREADS 覆盖）。
     PARALLEL_EVAL:        bool = False
-    EVAL_WORKERS:         int  = 0    # 0=auto (physical cores, cap 8)
-    EVAL_INTRA_THREADS:   int  = 0    # 0=auto (physical cores)
+    EVAL_WORKERS:         int  = 0    # 0=auto (logical cpus, cap 8)
+    EVAL_INTRA_THREADS:   int  = 0    # 0=auto (logical cpus)

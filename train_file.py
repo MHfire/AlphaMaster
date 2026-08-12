@@ -16,6 +16,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+# 必须早于任何会拉入 torch 的导入：libiomp 在 DLL 载入时才读 KMP_BLOCKTIME。
+from utils.omp_env import configure_omp
+
+configure_omp()
+
 from utils.train_logging import configure_train_stdio
 
 configure_train_stdio()

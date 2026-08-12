@@ -24,6 +24,11 @@ if sys.stdout is None or sys.stderr is None:
     if sys.stderr is None:
         sys.stderr = _log_fp
 
+# 必须早于任何会拉入 torch 的导入：libiomp 在 DLL 载入时才读 KMP_BLOCKTIME。
+from utils.omp_env import configure_omp
+
+configure_omp()
+
 from config import Config
 from data_pipeline.data_manager import MT5DataManager
 from data_pipeline.fetcher import MT5DataFetcher

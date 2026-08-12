@@ -15,14 +15,23 @@ import torch
 # 策略：与 MT5_AlphaGPT 一致——保持 intra_threads=full cores，让 PyTorch 内部
 # 多线程处理大张量；同时开 8 workers 并行评估不同公式。
 # PyTorch 的 intra-op 线程在执行期间会释放 GIL，允许多个 worker 真正并行。
-_PHYS_CORES = os.cpu_count() or 4
-_EVAL_WORKERS = min(_PHYS_CORES, 8)
-_INTRA = _PHYS_CORES  # 保持满线程，不做 phys // workers
+#
+# 注意 os.cpu_count() 返回的是**逻辑处理器**数（超线程后的数量），不是物理核。
+# 旧名 _PHYS_CORES 是误导：13490 上物理核 10、逻辑处理器 16，这里取到的是 16。
+# 实测超订阅到逻辑处理器数是划算的（M15 主导算子 T=25600：10 线程 21.2ms、
+# 16 线程 17.3ms），所以默认值维持不变。
+_LOGICAL_CPUS = os.cpu_count() or 4
+_EVAL_WORKERS = min(_LOGICAL_CPUS, 8)
 try:
     torch.set_num_interop_threads(_EVAL_WORKERS)
 except RuntimeError:
     pass  # 已被锁定
-torch.set_num_threads(_INTRA)
+
+# 显式设了 OMP_NUM_THREADS 就不要覆盖它。旧代码无条件 set_num_threads，导致
+# 用环境变量调线程数的尝试全部静默失效（设 OMP_NUM_THREADS=4 后
+# torch.get_num_threads() 仍是 16），排查性能问题时极易被误导。
+if not os.environ.get("OMP_NUM_THREADS"):
+    torch.set_num_threads(_LOGICAL_CPUS)
 
 import torch.nn.functional as F
 from torch.distributions import Categorical
@@ -392,19 +401,19 @@ class AlphaEngine:
         vm.execute / bt.evaluate_fold 等纯张量计算。
 
         线程配置（与 MT5_AlphaGPT 一致）：
-        - intra_threads = physical_cores（保持满，让大张量操作快）
+        - intra_threads = logical_cpus（保持满，让大张量操作快）
         - inter_threads = workers（允许多 worker 并行调度）
         PyTorch 的 intra-op 线程池会自适应负载，不会真的 8×8=64 全跑满。
         """
         from concurrent.futures import ThreadPoolExecutor
 
-        phys = _PHYS_CORES
+        cpus = _LOGICAL_CPUS
         workers = ModelConfig.EVAL_WORKERS
         if workers <= 0:
-            workers = min(phys, 8)
+            workers = min(cpus, 8)
         intra = ModelConfig.EVAL_INTRA_THREADS
         if intra <= 0:
-            intra = phys  # 保持满线程
+            intra = cpus  # 保持满线程
         # 线程已在模块 import 时设置，这里只确认
         try:
             torch.set_num_threads(intra)
@@ -417,7 +426,7 @@ class AlphaEngine:
             thread_name_prefix="alpha-eval",
         )
         print(f"[ParallelEval] workers={workers} intra_threads={intra} "
-              f"(physical_cores={phys})  pool={'ON' if workers > 1 else 'OFF'}",
+              f"(logical_cpus={cpus})  pool={'ON' if workers > 1 else 'OFF'}",
               flush=True)
 
     # ── 单条公式评估任务（线程安全）───────────────────────────────────────
