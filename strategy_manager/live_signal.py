@@ -84,6 +84,26 @@ def _call_zone(calibration: dict, value: float) -> tuple[float | None, bool]:
     return cov, not (float(lo) < value < float(hi))
 
 
+def _call_gap(calibration: dict, value: float) -> tuple[float | None, str | None]:
+    """因子还差多少才够极端到可以表态。
+
+    同样是「先观望」，差 0.002 和差 0.5 是两回事：前者下一根就可能翻牌，后者
+    这轮基本没戏。展示层需要这个距离才能把两种观望区分开。
+
+    Returns:
+        (距离, 方向)；方向 "up" 表示还需上涨才够 edge_hi，"down" 表示还需下跌
+        才够 edge_lo。已在表态区时返回 (0.0, None)；旧校准表无切点时 (None, None)。
+    """
+    lo, hi = calibration.get("edge_lo"), calibration.get("edge_hi")
+    if lo is None or hi is None:
+        return None, None
+    lo, hi = float(lo), float(hi)
+    if not (lo < value < hi):
+        return 0.0, None
+    up, down = hi - value, value - lo
+    return (up, "up") if up <= down else (down, "down")
+
+
 def _min_bars() -> int:
     """实盘最小 bar 数，与训练侧 Config.MIN_BARS 解耦。
 
@@ -139,7 +159,16 @@ def evaluate_signal(
     Returns:
         dict：state / direction / prob_up / prob_samples / prob_reliable / horizon /
         strength / position / factor_value / in_call_zone / coverage / bars_used /
-        message
+        message，另含供展示层直接读的派生量：
+
+        - p_up / p_down / p_flat：把条件概率还原成无条件的三分结局。prob_up 是
+          「真走得动时涨的概率」，单看它会高估可操作性；乘上 move_rate 才是
+          「涨且走得动」，剩下的 1-move_rate 是「基本不动」。
+        - mean_ret / base_rate：该档历史平均未来收益，以及全样本上涨基准率。
+          prob_up 要和 base_rate 比才看得出真实优势——基准本就 52% 时，60% 的
+          含义远不如基准 50% 时的 60%。
+        - call_gap / call_gap_side / edge_lo / edge_hi：距表态门槛还有多远。
+        - bin_index / n_bins：因子落在第几档，供展示层标出在分布中的位置。
     """
     close = raw_dict.get("close")
     if close is None or close.ndim != 2:
@@ -201,9 +230,21 @@ def evaluate_signal(
     prob_up = float(b["prob_up"]) if b else None
     prob_samples = int(b["n_move"]) if b else 0
     move_rate = float(b["move_rate"]) if b else None
+    mean_ret = float(b["mean_ret"]) if b and b.get("mean_ret") is not None else None
+    bin_index = int(b["index"]) if b and "index" in b else None
     move_thr = _min_move_rate()
     coverage, in_call_zone = _call_zone(cal, factor_last)
+    call_gap, call_gap_side = _call_gap(cal, factor_last)
     note = ""
+
+    # 三分结局：把条件概率摊回「涨 / 跌 / 基本不动」，三者之和为 1。
+    # 旧校准表的 move_rate 被 lookup_bin 补成 1.0，此时 p_flat=0，与改动前等价。
+    if prob_up is not None and move_rate is not None:
+        p_up = prob_up * move_rate
+        p_down = (1.0 - prob_up) * move_rate
+        p_flat = 1.0 - move_rate
+    else:
+        p_up = p_down = p_flat = None
 
     if prob_up is not None:
         # 概率口径：方向由 prob_up 与 0.5 的偏离决定，强度是偏离 0.5 的幅度翻倍，
@@ -246,6 +287,28 @@ def evaluate_signal(
         # 该档历史上真的走出有效波动的比例；旧校准表按 1.0 处理
         "move_rate": round(move_rate, 4) if move_rate is not None else None,
         "move_threshold": move_thr,
+        # 无条件三分结局，展示层直接画成一条堆叠比例条
+        "p_up": round(p_up, 4) if p_up is not None else None,
+        "p_down": round(p_down, 4) if p_down is not None else None,
+        "p_flat": round(p_flat, 4) if p_flat is not None else None,
+        # 该档历史平均未来收益（对数）与全样本上涨基准率
+        "mean_ret": round(mean_ret, 6) if mean_ret is not None else None,
+        "base_rate": (
+            round(float(cal["base_rate"]), 4)
+            if cal.get("base_rate") is not None else None
+        ),
+        # 距表态门槛的距离与所需方向；已在表态区时为 0
+        "call_gap": round(call_gap, 6) if call_gap is not None else None,
+        "call_gap_side": call_gap_side,
+        "edge_lo": (
+            round(float(cal["edge_lo"]), 6) if cal.get("edge_lo") is not None else None
+        ),
+        "edge_hi": (
+            round(float(cal["edge_hi"]), 6) if cal.get("edge_hi") is not None else None
+        ),
+        # 因子落在第几档 / 共几档，供展示层在分布条上标位置
+        "bin_index": bin_index,
+        "n_bins": len(cal.get("bins") or []) or None,
         # 因子是否进入训练时会表态的极端区间；旧校准表无此概念，恒为 True
         "in_call_zone": in_call_zone,
         "coverage": coverage,

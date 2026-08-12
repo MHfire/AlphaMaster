@@ -170,8 +170,9 @@ def lookup_bin(calibration: dict, value: float) -> dict | None:
     """查校准表：因子值落在哪一档，返回该档的完整统计。
 
     Returns:
-        该档字典（含 prob_up / n / n_move / move_rate / mean_ret）；表不可用或
-        因子值非有限时返回 None。
+        该档字典（含 prob_up / n / n_move / move_rate / mean_ret），另附 index =
+        该档在 bins 里的下标，供展示层标出因子当前落点；表不可用或因子值非有限时
+        返回 None。
 
         n_move 由调用方判断是否足够（见 MIN_BIN_SAMPLES），太少的档位不该展示成
         「概率 70%」——那可能只是 3 个样本里中了 2 个。
@@ -193,7 +194,9 @@ def lookup_bin(calibration: dict, value: float) -> dict | None:
         if value <= e:
             break
         pos += 1
-    b = dict(bins[min(pos, len(bins) - 1)])
+    pos = min(pos, len(bins) - 1)
+    b = dict(bins[pos])
+    b["index"] = pos
     if "n_move" not in b:
         b["n_move"] = int(b.get("n", 0))
         b["move_rate"] = 1.0

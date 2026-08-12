@@ -1949,66 +1949,212 @@ function rtSizePlain(strength, direction) {
   return "很有把握";
 }
 
+// 各周期的 bar 秒数，用于把 horizon 换算成时长（与后端 _TF_SECONDS 对齐）
+const RT_TF_SECONDS = {
+  "1m": 60, "5m": 300, "15m": 900, "30m": 1800,
+  "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800, "1M": 2592000,
+};
+
+// 一位小数，整数则不留小数点
+function rtTrimNum(x) {
+  const r = Math.round(x * 10) / 10;
+  return Number.isInteger(r) ? String(r) : r.toFixed(1);
+}
+
 /**
- * 监控卡中心要显示的两行字。
+ * 把 horizon 从「N 根 bar」换算成白话时间窗。
  *
- * 有校准表就报上涨概率与该档历史样本数——概率是「历史上因子值落在同一档的样本里
- * 后来涨了的比例」，样本数决定这个比例可不可信，30 次里涨 20 次和 400 次里涨 260 次
- * 说服力差得远，只报百分比会误导。没有校准表则退回强度白话，并明说不是概率。
+ * 不能按自然时长直接乘：A 股 1h 一天只有 4 根，「未来 10 根」是 2.5 个交易日而不是
+ * 10 小时。bars_per_day 由后端从真实 K 线数出来，跨市场都成立。
+ */
+function rtHorizonPlain(w) {
+  const h = Number(w.horizon) || 0;
+  if (!h) return "";
+  const tf = w.timeframe;
+  if (tf === "1d") return `未来约 ${h} 个交易日`;
+  if (tf === "1w") return `未来约 ${h} 周`;
+  if (tf === "1M") return `未来约 ${h} 个月`;
+
+  const bpd = Number(w.bars_per_day) || 0;
+  if (bpd > 0 && h / bpd >= 1) return `未来约 ${rtTrimNum(h / bpd)} 个交易日`;
+
+  const secs = h * (RT_TF_SECONDS[tf] || 0);
+  if (secs >= 3600) return `未来约 ${rtTrimNum(secs / 3600)} 小时`;
+  if (secs > 0) return `未来约 ${Math.round(secs / 60)} 分钟`;
+  return `未来 ${h} 根`;
+}
+
+/**
+ * 方向 + 时间窗那一行。
  *
- * 启用有效波动中性带的策略（conditional=true），上涨概率是**条件概率**：只在未来
- * 确实走出足够振幅的样本里统计。所以必须同时报「有效波动」比例，否则「上涨 60%」
- * 会被读成可以下手，而实际上这一档可能十次有七次原地不动。
- *
- * 因子没进极端区间（in_call_zone=false）时直接显示「观望」而不报方向：训练时这段
+ * 因子没进极端区间（in_call_zone=false）时后端已把 direction 置为 FLAT：训练时这段
  * 样本一律弃权、从不计分，把「上涨 47%」渲染成预期下跌是在报一个从没验证过的判断。
  */
-function rtConfidence(w) {
-  if (w.state !== "ok") return { head: "—", sub: "" };
+function rtVerdict(w) {
+  const dir = w.state === "ok" ? RT_DIR[w.direction] || RT_DIR.FLAT : null;
+  const label = dir ? dir.label : RT_STATE_LABEL[w.state] || w.state;
+  const cls = dir ? dir.cls : "rt-flat";
+  const span = w.state === "ok" ? rtHorizonPlain(w) : "";
+  return `<div class="rt-verdict">
+      <span class="rt-dir ${cls}">${escHtml(label)}</span>
+      ${span ? `<span class="rt-span">${escHtml(span)}</span>` : ""}
+    </div>`;
+}
+
+/**
+ * 三分结局条：涨 / 跌 / 基本不动。
+ *
+ * 这是整张卡最该被先看到的东西。prob_up 是条件概率（只在「真走得动」的样本里统计），
+ * 单独显示成大字会被读成「74% 会涨」，而实际上那一档可能三成时候原地不动。摊成三段
+ * 之后不需要用户自己做乘法，比例条的宽度就是结论。
+ */
+function rtOutcomeBar(w) {
+  if (w.state !== "ok" || w.p_up == null) return "";
+  const segs = [
+    { key: "up", label: "涨", v: Number(w.p_up) || 0 },
+    { key: "down", label: "跌", v: Number(w.p_down) || 0 },
+    { key: "flat", label: "不动", v: Number(w.p_flat) || 0 },
+  ];
+  const total = segs.reduce((a, s) => a + s.v, 0) || 1;
+  const pctOf = (s) => (s.v / total) * 100;
+  const tipParts = segs.map((s) => `${s.label} ${pctOf(s).toFixed(0)}%`);
+  if (w.horizon) tipParts.unshift(`${rtHorizonPlain(w)}：`);
+  const tip =
+    tipParts.join(" · ") +
+    (w.conditional ? "；「不动」= 历史上该档未走出有效波动的比例" : "");
+
+  const inner = segs
+    .map((s) => {
+      const pct = pctOf(s);
+      if (pct <= 0.5) return "";
+      // 段太窄放不下文字，只留 title
+      const txt = pct >= 15 ? `${s.label} ${pct.toFixed(0)}%` : "";
+      return `<span class="rt-outcome-seg rt-outcome-${s.key}" style="flex:${pct.toFixed(2)}">${escHtml(txt)}</span>`;
+    })
+    .join("");
+  return `<div class="rt-outcome" title="${escHtml(tip)}">${inner}</div>`;
+}
+
+/**
+ * 幅度 / 相对基准优势 / 样本量。
+ *
+ * prob_up 要跟 base_rate 比才看得出真实优势：基准本就 52% 时，60% 的含义远不如
+ * 基准 50% 时的 60%。mean_ret 是对数收益，换算成百分比才好读。
+ */
+function rtFacts(w) {
+  if (w.state !== "ok") return "";
   if (w.prob_up == null) {
-    return {
-      head: rtSizePlain(w.strength, w.direction),
-      sub: w.has_calibration === false ? "无概率校准表" : "",
-    };
+    const plain = rtSizePlain(w.strength, w.direction);
+    const note = w.has_calibration === false ? "无概率校准表，只能给信号强弱" : "";
+    return `<div class="rt-facts rt-weak"><span>${escHtml(plain)}</span>${
+      note ? `<span>${escHtml(note)}</span>` : ""
+    }</div>`;
   }
-  const pct = (Number(w.prob_up) * 100).toFixed(0) + "%";
+
+  const items = [];
+  if (w.mean_ret != null) {
+    const pct = (Math.exp(Number(w.mean_ret)) - 1) * 100;
+    const cls = pct >= 0 ? "rt-pos" : "rt-neg";
+    items.push(
+      `历史同类平均 <b class="${cls}">${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%</b>`
+    );
+  }
+  if (w.base_rate != null) {
+    const pp = (Number(w.prob_up) - Number(w.base_rate)) * 100;
+    const cls = pp >= 0 ? "rt-pos" : "rt-neg";
+    items.push(`比基准 <b class="${cls}">${pp >= 0 ? "+" : ""}${pp.toFixed(0)}pp</b>`);
+  }
   const n = Number(w.prob_samples) || 0;
-  const span = w.horizon ? `未来 ${w.horizon} 根` : "未来";
-  const rate = w.move_rate == null ? null : Number(w.move_rate);
-  const cov = w.coverage == null ? null : Number(w.coverage);
-
-  // 因子没进极端区间：训练时这段样本一律弃权、从不计分，概率是外推出来的，
-  // 别把它显示成一个可以下手的方向。
-  if (w.in_call_zone === false) {
-    return {
-      head: "观望",
-      sub: `${span} · 因子未进极端区${cov == null ? "" : `（只在最极端 ${(cov * 100).toFixed(0)}% 表态）`}`,
-      tip:
-        `训练只在因子最极端的 ${cov == null ? "一小部分" : (cov * 100).toFixed(0) + "%"} 样本上评判对错，` +
-        `当前因子落在中间区间——历史上这一段的涨跌接近随机，参考价值很低。` +
-        `（这一档的历史上涨频率是 ${pct}，仅供参考，不构成方向。）`,
-      weak: true,
-    };
+  if (n) {
+    items.push(
+      `样本 <b>${n.toLocaleString()}</b> 次${w.prob_reliable ? "" : "（偏少）"}`
+    );
   }
+  if (!items.length) return "";
 
-  const parts = [span];
-  if (w.conditional && rate != null) {
-    parts.push(`有效波动 ${(rate * 100).toFixed(0)}%`);
-  }
-  if (n) parts.push(`历史样本 ${n.toLocaleString()} 次${w.prob_reliable ? "" : "（偏少）"}`);
+  const tip =
+    (w.mean_ret != null
+      ? `「历史同类平均」是该档所有有效波动样本的平均${rtHorizonPlain(w)}收益。`
+      : "") +
+    (w.base_rate != null
+      ? `「比基准」是该档上涨概率减去全样本上涨基准率 ${(Number(w.base_rate) * 100).toFixed(0)}%，这才是真实优势。`
+      : "");
+  return `<div class="rt-facts${w.prob_reliable ? "" : " rt-weak"}" title="${escHtml(tip)}">${items
+    .map((s) => `<span>${s}</span>`)
+    .join("")}</div>`;
+}
 
-  const tip = w.conditional
-    ? `上涨 ${pct} 是「未来 ${w.horizon || "H"} 根确实走出有效波动时」的概率；` +
-      `该档历史上只有 ${rate == null ? "—" : (rate * 100).toFixed(0) + "%"} 的时候走得动。` +
-      `两者要一起看：概率再高，走不动也做不了。`
-    : "上涨概率 = 历史上因子值落在同一档的样本里，后来涨了的比例。";
+/**
+ * 观望时补一行「还差多远才表态」。
+ *
+ * 同样显示「先观望」，差 0.002 和差 0.5 完全是两回事：前者下一根就可能翻牌，后者
+ * 这轮基本没戏。不给这个距离，用户没法判断该不该盯着。
+ */
+function rtGapRow(w) {
+  if (w.state !== "ok" || w.in_call_zone !== false || w.call_gap == null) return "";
+  const gap = Number(w.call_gap);
+  const side = w.call_gap_side;
+  const edge = side === "up" ? w.edge_hi : w.edge_lo;
+  const verb = side === "up" ? "再涨" : "再跌";
+  const detail =
+    w.factor_value != null && edge != null
+      ? `（当前 ${Number(w.factor_value).toFixed(4)} / 门槛 ${Number(edge).toFixed(4)}）`
+      : "";
+  const cov =
+    w.coverage == null
+      ? ""
+      : `训练只在最极端 ${(Number(w.coverage) * 100).toFixed(0)}% 的样本上表态，`;
+  const tip = `${cov}当前因子落在中间区间，历史上这一段的涨跌接近随机，所以不给方向。`;
+  return `<div class="rt-gap" title="${escHtml(tip)}">因子${escHtml(verb)} <b>${gap.toFixed(
+    4
+  )}</b> 即进入表态区${escHtml(detail)}</div>`;
+}
 
-  return {
-    head: `上涨 ${pct}`,
-    sub: parts.join(" · "),
-    tip,
-    weak: n > 0 && !w.prob_reliable,
-  };
+/**
+ * 十档分布条 + 当前因子落点。
+ *
+ * 裸的因子值（+1.7563）没有位置感，看不出是刚过门槛还是顶到最右一档。按 prob_up
+ * 着色后，一眼就能看出当前档在整条分布里的位置和成色。
+ */
+function rtBinStrip(w) {
+  const bins = w.bin_profile || [];
+  if (!bins.length) return "";
+  const idx = w.bin_index;
+  const cells = bins
+    .map((b, i) => {
+      const p = Number(b.prob_up);
+      // 0.30~0.70 线性映射到红→绿，超出则饱和
+      const t = Math.max(0, Math.min(1, (p - 0.3) / 0.4));
+      const hue = Math.round(t * 130);
+      const cur = i === idx ? " rt-bincell-cur" : "";
+      const tip =
+        `第 ${i + 1} / ${bins.length} 档 · 因子 ${Number(b.lo).toFixed(2)}~${Number(b.hi).toFixed(2)}` +
+        ` · 上涨 ${(p * 100).toFixed(0)}% · 有效波动 ${(Number(b.move_rate) * 100).toFixed(0)}%` +
+        (i === idx ? "（当前）" : "");
+      return `<i class="rt-bincell${cur}" style="background:hsl(${hue} 68% 44%)" title="${escHtml(tip)}"></i>`;
+    })
+    .join("");
+  const factorText = w.factor_value != null ? Number(w.factor_value).toFixed(4) : "—";
+  const pos = idx != null ? `第 ${idx + 1}/${bins.length} 档` : "";
+  return `<div class="rt-binrow">
+      <span class="rt-binlabel">因子 <b>${escHtml(factorText)}</b>${
+        pos ? ` <em>${escHtml(pos)}</em>` : ""
+      }</span>
+      <div class="rt-binstrip">${cells}</div>
+    </div>`;
+}
+
+/** 概率走势微线；全是同一个值时不画，免得给出「在动」的错觉 */
+function rtSparkRow(w) {
+  const vals = (w.history || []).map(Number).filter(Number.isFinite);
+  if (vals.length < 2) return "";
+  if (new Set(vals.map((v) => v.toFixed(4))).size < 2) return "";
+  const kind = w.history_kind === "prob" ? "上涨概率" : "信号强度";
+  const color = w.direction === "SHORT" ? "#f87171" : "#5eead4";
+  return `<div class="rt-sparkrow">
+      <span class="rt-sparklabel">${escHtml(kind)}走势</span>
+      ${sparklineSVG(vals, { color, w: 96, h: 20 })}
+    </div>`;
 }
 
 function escHtml(s) {
@@ -2534,18 +2680,6 @@ async function refreshRealtime() {
   tickRtCountdowns();
 }
 
-// 半环表盘（180° 上半环，值弧按强度填充）
-const RT_ARC_LEN = 150.8; // π * 48
-function halfRingGauge(strength, colorHex) {
-  const s = Math.max(0, Math.min(1, strength || 0));
-  const off = RT_ARC_LEN * (1 - s);
-  return `<svg class="rt-gauge-svg" viewBox="0 0 120 74" aria-hidden="true">
-    <path class="rt-gauge-track" d="M12 62 A 48 48 0 0 1 108 62" />
-    <path class="rt-gauge-val" d="M12 62 A 48 48 0 0 1 108 62"
-      style="stroke:${colorHex};stroke-dasharray:${RT_ARC_LEN};stroke-dashoffset:${off.toFixed(1)};" />
-  </svg>`;
-}
-
 function renderRealtimeGrid(watches) {
   const grid = $("rtGrid");
   if (!grid) return;
@@ -2557,6 +2691,7 @@ function renderRealtimeGrid(watches) {
   }
 
   // 签名：只在信号相关字段变化时重建（避免每次轮询重播动画）
+  // 新增的派生字段也要进签名，否则数值变了卡片不会重建
   const sig = watches
     .map((w) =>
       [
@@ -2566,6 +2701,15 @@ function renderRealtimeGrid(watches) {
         w.strength,
         w.prob_up,
         w.prob_samples,
+        w.p_up,
+        w.p_down,
+        w.p_flat,
+        w.mean_ret,
+        w.base_rate,
+        w.call_gap,
+        w.bin_index,
+        w.bars_per_day,
+        (w.history || []).length,
         w.warn,
         w.message,
         w.last_bar_ts,
@@ -2598,22 +2742,21 @@ function renderRealtimeGrid(watches) {
   grid.innerHTML = watches
     .map((w) => {
       const dir = w.state === "ok" ? RT_DIR[w.direction] || RT_DIR.FLAT : null;
-      const color = dir ? dir.color : "#7a8a9e";
-      const strength = w.state === "ok" ? w.strength || 0 : 0;
-      const conf = rtConfidence(w);
-      const dirLabel = dir ? dir.label : RT_STATE_LABEL[w.state] || w.state;
       const dirCls = dir ? dir.cls : "rt-flat";
       const srcLabel = (rtSourceById[w.source] || {}).label || w.source;
-      const factorText = w.factor_value != null ? Number(w.factor_value).toFixed(4) : "—";
       const warn = w.warn ? `<div class="rt-warn" title="${escHtml(w.warn)}">⚠ ${escHtml(w.warn)}</div>` : "";
       const displayMsg =
         w.message === RT_TV_BLOCKED_CODE || w.tv_blocked
           ? "无法连接 TradingView：请开启全局 VPN（TUN）或使用云服务器"
           : w.message;
+      // 门槛距离行已经把「因子没进极端区所以不表态」说清楚了（含悬停详解），
+      // 后端那条同义的长句此时是重复信息。低波动闸门的原因与它互斥，仍照常显示。
+      const gapRow = rtGapRow(w);
       // state === "ok" 时也要显示 message：低波动闸门强制观望的原因就在这里
-      const msg = displayMsg
-        ? `<div class="rt-msg">${escHtml(displayMsg)}</div>`
-        : "";
+      const msg =
+        displayMsg && !gapRow
+          ? `<div class="rt-msg">${escHtml(displayMsg)}</div>`
+          : "";
       return `
     <div class="rt-card ${dirCls}" data-id="${escHtml(w.id)}">
       <button class="rt-remove" data-remove="${escHtml(w.id)}" title="移除监控">×</button>
@@ -2622,16 +2765,13 @@ function renderRealtimeGrid(watches) {
         <span class="rt-tf">${escHtml(w.timeframe)}</span>
         <span class="rt-src">${escHtml(srcLabel)}</span>
       </div>
-      <div class="rt-gauge">
-        ${halfRingGauge(strength, color)}
-        <div class="rt-gauge-center">
-          <div class="rt-strength${conf.weak ? " rt-weak" : ""}">${escHtml(conf.head)}</div>
-          <div class="rt-dir ${dirCls}">${dirLabel}</div>
-        </div>
-      </div>
-      ${conf.sub ? `<div class="rt-samples${conf.weak ? " rt-weak" : ""}"${conf.tip ? ` title="${escHtml(conf.tip)}"` : ""}>${escHtml(conf.sub)}</div>` : ""}
+      ${rtVerdict(w)}
+      ${rtOutcomeBar(w)}
+      ${rtFacts(w)}
+      ${gapRow}
+      ${rtBinStrip(w)}
+      ${rtSparkRow(w)}
       <div class="rt-meta">
-        <span class="rt-meta-item">因子 <b>${factorText}</b></span>
         <span class="rt-meta-item">${escHtml(w.strategy_name)}</span>
       </div>
       <div class="rt-foot">
