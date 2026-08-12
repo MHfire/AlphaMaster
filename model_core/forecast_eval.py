@@ -652,7 +652,7 @@ def evaluate_symbol(
     times: Tensor | None = None,
     horizon: int | None = None,
     horizons: tuple[int, ...] = DEFAULT_HORIZONS,
-    n_folds: int = 5,
+    n_folds: int | None = None,
     gap: int | None = None,
     n_bins: int = DEFAULT_N_BINS,
     bars: dict | None = None,
@@ -676,6 +676,11 @@ def evaluate_symbol(
     """
     H = int(horizon or ModelConfig.TARGET_HORIZON)
     gap = int(gap if gap is not None else getattr(ModelConfig, "WF_GAP", 20))
+    # 折数与训练端共用 ModelConfig.WF_N_FOLDS，否则体检报告切出来的验证段会和
+    # 训练时评分用的验证段不是同一批 bar。
+    n_folds = int(
+        n_folds if n_folds is not None else getattr(ModelConfig, "WF_N_FOLDS", 4)
+    )
     cov = float(
         coverage if coverage is not None
         else getattr(ModelConfig, "FORECAST_COVERAGE", 1.0)

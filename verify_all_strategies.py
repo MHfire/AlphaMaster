@@ -7,7 +7,9 @@ verify_all_strategies.py — 极度严谨的独立回测验证
 3. 计算仓位 = tanh(factor[t])，应用 MIN_TRADE_EXPOSURE
 4. PnL = pos[t] * target_ret[t] - |pos[t]-pos[t-1]| * cost
 5. 严格统计：年化、Sharpe、Sortino、MDD、胜率、多空比、前后一致性
-6. Walk-forward 4 折（不复用 engine 的实现）
+6. Walk-forward 折叠：只复用 engine 的**折叠边界**，指标仍独立计算
+   （原先这里另抄了一份 n_folds=4、连 gap 参数都没有的实现，它和训练端的切分
+    早已不一致，算出来的"验证段"其实包含训练段，不是独立验证而是陈旧副本）
 7. 多 cost 场景压力测试
 8. Beta 中性检验
 
@@ -30,6 +32,9 @@ from data_pipeline.fetcher import MT5DataFetcher
 from data_pipeline.data_manager import MT5DataManager
 from model_core.vm import StackVM
 from model_core.vocab import FORMULA_VOCAB
+# 只借折叠边界：验证段必须和训练端评分用的是同一批 bar，否则两边的数字无法对照。
+# 指标（年化/Sharpe/MDD…）仍在本文件里从第一性原理算，不碰 engine 的 reward。
+from model_core.engine import _build_walk_forward_folds
 from strategy_manager.signal import compute_target_positions_stateless
 
 # ── 常量 ──────────────────────────────────────────────────────────────
@@ -169,15 +174,11 @@ def independent_backtest(factor: torch.Tensor, target_ret: torch.Tensor,
             "short_ratio": (pos[n] < -0.05).float().mean().item(),
         })
 
-    # ── Walk-Forward 4 折（独立实现）──────────────────────────────────
-    n_folds = 4
-    fold_size = T // n_folds
+    # ── Walk-Forward：折叠边界取自 engine，保证与训练端同一批 bar ────────
     wf_results = []
-    for k in range(1, n_folds):
-        train_end = fold_size * k
-        val_start = train_end
-        val_end = min(train_end + fold_size, T)
-        if val_start >= T or val_end <= val_start:
+    for k, fold in enumerate(_build_walk_forward_folds(T), start=1):
+        val_start, val_end = fold["val_start"], fold["val_end"]
+        if val_end <= val_start:
             continue
         val_pnl = port_pnl[val_start:val_end]
         val_ann = val_pnl.mean().item() * PERIODS_PER_YEAR

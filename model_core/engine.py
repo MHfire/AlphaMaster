@@ -95,36 +95,112 @@ def _fallback_data_file_for_symbol(symbol: str) -> tuple[str | None, str | None]
 # Walk-Forward 折叠构建
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _build_walk_forward_folds(T: int, n_folds: int = 5, gap: int = 20) -> list[dict]:
-    """构建 Walk-Forward 折叠。
+_WF_GAP_WARNED: set[tuple[int, int, int, int]] = set()
 
-    改为 rolling window（train_start = (k-1)*fold_size）以避免 expanding window
-    导致早期折的 val 数据被后续折的 train 切片包含，造成 val_score 不再严格 OOS。
 
-    同时修正最后一折 val_end = min(val_start + fold_size, T)，避免最后一折 val
-    大小不均导致均值被该折主导。
+def _wf_degenerate_fold(T: int) -> list[dict]:
+    """数据太短切不出验证段时的兜底：全量训练、无验证。
+
+    train_end == T 是 train() 里 use_wf 的退化判据，改这里要同步那处。
     """
-    fold_size = T // n_folds
-    if fold_size < 2:
-        return [{"train_start": 0, "train_end": T, "val_start": 0, "val_end": T, "gap": 0}]
-    total_required = fold_size * n_folds + gap * (n_folds - 1)
-    if total_required > T:
-        gap = max(0, (T - fold_size * n_folds) // n_folds)
-    folds = []
-    for k in range(1, n_folds):
-        # rolling window：每折 train 起点前移，避免包含早期折的 val 切片
-        train_start = (k - 1) * fold_size
-        train_end   = k * fold_size
+    return [{"train_start": 0, "train_end": T, "val_start": 0, "val_end": T, "gap": 0}]
+
+
+def _wf_layout(T: int, n_folds: int, gap: int, train_ratio: float) -> list[dict]:
+    """按「折内切分 + 双侧 purge」试算一种布局；切不出合法折时返回空列表。
+
+    布局 [ train | gap | val | gap ] × n_folds，slice = (T - 2*K*gap) // K。
+    先把 2*K 个 gap 从 T 里扣掉再分块，这是与旧实现的关键差别——旧实现从
+    fold_size 的余量里挤 gap，而 fold_size = T // n_folds 已经把 T 分完了，
+    于是 gap 必然被压成 0（详见 ModelConfig.WF_GAP 上方的说明）。
+    """
+    usable = T - 2 * n_folds * gap
+    if usable < n_folds * 4:
+        return []
+    slice_len = usable // n_folds
+    train_len = int(slice_len * train_ratio)
+    val_len   = slice_len - train_len
+    if train_len < 2 or val_len < 2:
+        return []
+    stride = slice_len + 2 * gap
+    folds: list[dict] = []
+    for k in range(n_folds):
+        train_start = k * stride
+        train_end   = train_start + train_len
         val_start   = train_end + gap
-        # 最后一折 val_end 用 min 避免超出 T，且与其他折大小一致
-        val_end     = min(val_start + fold_size, T)
-        if val_start >= T or val_end <= val_start:
+        val_end     = val_start + val_len
+        if val_end > T:
             break
         folds.append({"train_start": train_start, "train_end": train_end,
                       "val_start": val_start, "val_end": val_end, "gap": gap})
-    if not folds:
-        return [{"train_start": 0, "train_end": T, "val_start": 0, "val_end": T, "gap": 0}]
     return folds
+
+
+def _warn_gap_shrunk(T: int, n_folds: int, want: int, actual: int, horizon: int) -> None:
+    """gap 被缩减时必须出声。静默缩减正是旧实现掩盖泄漏的方式。"""
+    key = (T, n_folds, want, actual)
+    if key in _WF_GAP_WARNED:
+        return
+    _WF_GAP_WARNED.add(key)
+    msg = (f"[折叠] 数据不足，purge gap 由 {want} 缩减为 {actual}"
+           f"（T={T}, 折数={n_folds}）")
+    if actual < horizon:
+        msg += (f"；已低于 TARGET_HORIZON={horizon}，验证段的答案会部分落在训练段内，"
+                f"val_score 不再严格样本外")
+    print(msg, flush=True)
+
+
+def _build_walk_forward_folds(
+    T: int,
+    n_folds: int | None = None,
+    gap: int | None = None,
+    train_ratio: float | None = None,
+) -> list[dict]:
+    """构建 Walk-Forward 折叠：折内切分 + 双侧 purge。
+
+    把 T 切成 n_folds 个等长块，块内前 train_ratio 训练、后段验证，训练与验证
+    之间以及块与块之间都留 gap：
+
+        [ train | gap | val | gap ][ train | gap | val | gap ] ...
+
+    核心不变量是**所有 train 区间的并集与所有 val 区间的并集互不相交**。旧的
+    rolling window 实现里，第 k 折的 val 段恰好就是第 k+1 折的 train 段，实测
+    4 折中有 3 折的 val 完全被其它折训练过；reward 取 train 段、val_score 取 val
+    段，两者算的却是同一批 bar，于是过拟合门控和校准表一起失效。
+
+    两侧都留 gap 的原因见 ModelConfig.WF_GAP 上方说明：target_ret 向前看 H 根，
+    train 尾部的答案会漏进 val，val 尾部的答案也会漏进下一折的 train。
+
+    Args:
+        T:           总 bar 数。
+        n_folds:     折数，None 时取 ModelConfig.WF_N_FOLDS。注意新语义下它就是
+                     折数本身，而旧实现返回 n_folds-1 折。
+        gap:         purge gap，None 时取 ModelConfig.WF_GAP。
+        train_ratio: 块内训练段占比，None 时取 ModelConfig.WF_TRAIN_RATIO。
+
+    Returns:
+        折叠列表，每项含 train_start / train_end / val_start / val_end / gap。
+        数据短到切不出验证段时返回单折退化结果（全量训练、无验证）。
+    """
+    K     = int(n_folds if n_folds is not None else ModelConfig.WF_N_FOLDS)
+    want  = int(gap if gap is not None else ModelConfig.WF_GAP)
+    ratio = float(
+        train_ratio if train_ratio is not None else ModelConfig.WF_TRAIN_RATIO
+    )
+    H = int(getattr(ModelConfig, "TARGET_HORIZON", 1))
+    if K < 2 or want < 0 or not (0.0 < ratio < 1.0):
+        return _wf_degenerate_fold(T)
+
+    # gap 逐级缩减而不是一步归零：先砍半，再退到 H（刚好覆盖 target 重叠），
+    # 最后才允许 0。dict.fromkeys 去重并保持降序。
+    for g in dict.fromkeys([want, want // 2, min(H, want), 0]):
+        folds = _wf_layout(T, K, g, ratio)
+        if not folds:
+            continue
+        if g < want:
+            _warn_gap_shrunk(T, K, want, g, H)
+        return folds
+    return _wf_degenerate_fold(T)
 
 
 def _repetition_penalty(formula: list[int]) -> float:
@@ -236,10 +312,15 @@ class ConstrainedSampler:
 
 class AlphaEngine:
     def __init__(self, data_manager=None, use_lord_regularization=True,
-                 lord_decay_rate=1e-3, lord_num_iterations=5, n_folds: int = 5,
+                 lord_decay_rate=1e-3, lord_num_iterations=5,
+                 n_folds: int | None = None,
                  target_symbol: str | None = None):
         self.data_manager  = data_manager
-        self.n_folds       = n_folds
+        # None 时读配置：折数的单一真源是 ModelConfig.WF_N_FOLDS，避免各入口
+        # 各写一个默认值（旧代码这里是 5，verify_all_strategies 里却是 4）。
+        self.n_folds       = int(
+            n_folds if n_folds is not None else ModelConfig.WF_N_FOLDS
+        )
         self.target_symbol = target_symbol   # None = 多品种模式，str = 单品种模式
         # 产物命名需要周期；由训练入口在构造后写入（未知时退化为不含周期的命名）
         self.timeframe: str | None = None
@@ -1415,6 +1496,11 @@ class AlphaEngine:
             table["n_folds"] = len(xs)
             table["built_at"] = int(time.time())
             table["is_final"] = is_final
+            # 折叠口径：这张表的每一档 prob_up 都只统计验证段样本，所以验证段怎么切
+            # 直接决定这些概率。旧的重叠口径下 75% 的「验证段」其实被别的折训练过，
+            # 概率系统性偏高；缺这个字段即为那批需要作废的旧表。
+            table["wf_scheme"] = ModelConfig.WF_SCHEME
+            table["wf_gap"] = int(folds[0].get("gap", 0)) if folds else 0
             # 口径标记：实时端据此判断这张表的 prob_up 是不是「有效波动条件下」的
             # 概率。缺这个字段即为引入中性带之前的旧表。
             table["deadzone_atr"] = (
@@ -1509,6 +1595,12 @@ class AlphaEngine:
         ckpt = {
             "step":                 step,
             "vocab_version":        VOCAB_VERSION,   # task 12.2: 版本校验所需
+            # 折叠口径版本：best_score / elite pool 的排序全部来自 val_score，
+            # 换了折叠口径这些分数就不可比。load_checkpoint 据此拒绝沿用。
+            "wf_scheme":            ModelConfig.WF_SCHEME,
+            "wf_n_folds":           self.n_folds,
+            "wf_gap":               ModelConfig.WF_GAP,
+            "wf_train_ratio":       ModelConfig.WF_TRAIN_RATIO,
             "model_state_dict":     self.model.state_dict(),
             "optimizer_state_dict": self.opt.state_dict(),
             "best_score":           self.best_score,
@@ -1549,13 +1641,30 @@ class AlphaEngine:
 
         self.model.load_state_dict(ckpt["model_state_dict"], strict=False)
         self.opt.load_state_dict(ckpt["optimizer_state_dict"])
-        self.best_score          = ckpt.get("best_score",  -float('inf'))
-        self.best_formula        = ckpt.get("best_formula", None)
-        self._best_snapshot      = ckpt.get("best_snapshot", None)
-        self.factor_pool         = ckpt.get("factor_pool", [])
-        self._factor_pool_counter = ckpt.get("factor_pool_counter", 0)
-        self._elite_pool         = ckpt.get("elite_pool", [])
-        self._elite_counter      = ckpt.get("elite_counter", 0)
+
+        # ── 折叠口径校验 ──────────────────────────────────────────────────
+        # 权重和 optimizer 跨口径仍然可用（它们只是参数），但 best_score、
+        # best_formula、best_snapshot、elite pool、factor pool 全部由 val_score
+        # 排序而来，换了折叠口径这些分数就不可比。沿用旧的 best_score 会让新口径
+        # 下的分数永远刷不过它，冠军再也不更新——必须显式丢弃而不是静默续训。
+        ckpt_scheme = ckpt.get("wf_scheme")
+        scheme_ok = ckpt_scheme == ModelConfig.WF_SCHEME
+        if scheme_ok:
+            self.best_score          = ckpt.get("best_score",  -float('inf'))
+            self.best_formula        = ckpt.get("best_formula", None)
+            self._best_snapshot      = ckpt.get("best_snapshot", None)
+            self.factor_pool         = ckpt.get("factor_pool", [])
+            self._factor_pool_counter = ckpt.get("factor_pool_counter", 0)
+            self._elite_pool         = ckpt.get("elite_pool", [])
+            self._elite_counter      = ckpt.get("elite_counter", 0)
+        else:
+            self.best_score           = -float('inf')
+            self.best_formula         = None
+            self._best_snapshot       = None
+            self.factor_pool          = []
+            self._factor_pool_counter = 0
+            self._elite_pool          = []
+            self._elite_counter       = 0
         self._restart_count      = ckpt.get("restart_count", 0)
         for k, v in ckpt.get("training_history", {}).items():
             self.training_history[k] = v
@@ -1564,6 +1673,15 @@ class AlphaEngine:
         self._elite_pool = self._dedup_elite_pool(self._elite_pool)
 
         completed = ckpt.get("step", 0)
+        if not scheme_ok:
+            tqdm.write(
+                f"[检查点] 折叠口径不匹配："
+                f"checkpoint={ckpt_scheme or '缺失（重叠口径的旧产物）'} "
+                f"当前={ModelConfig.WF_SCHEME}。"
+                f"已丢弃 best_score / best_formula / 精英池 / 因子池"
+                f"（旧分数在新口径下不可比，沿用会导致冠军永不更新）；"
+                f"模型权重与 optimizer 仍从第 {completed} 步续用。"
+            )
         tqdm.write(f"[检查点] 已从 {path} 恢复。"
                    f" 当前步={completed}  最优={self.best_score:.4f}"
                    f"  精英池={len(self._elite_pool)}（去重后）")

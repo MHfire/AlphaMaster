@@ -202,16 +202,43 @@ class ModelConfig:
     CORR_THRESHOLD:   float = 0.85
     CORR_PENALTY:     float = 0.8
 
-    # ── Walk-Forward Gap ───────────────────────────────────────────────
-    # P2-6 修复说明：gap 必须按 target_horizon 标定，且与 CPCV purge gap 统一。
-    # target_ret 用 log(open[t+1+H]/open[t+1])，相邻样本的预测区间重叠 H-1 根，
-    # 若 gap < H 则验证段的答案会部分落在训练段内，val_score 不再严格 OOS。
+    # ── Walk-Forward 折叠：折内切分 + 双侧 purge ────────────────────────
+    # 2026-08-12 重写。旧实现（rolling window，fold_size = T // n_folds）有两个
+    # 叠在一起的缺陷，实测 600028 M15（T=25600）：
+    #   1. gap 永远被吞成 0。旧代码先用 fold_size = T // n_folds 把 T 分完，再判
+    #      total_required = fold_size*n_folds + gap*(n_folds-1) > T。因为
+    #      T - fold_size*n_folds 最多只有 n_folds-1 根，该判断几乎恒真，于是 gap
+    #      被重算成 (T - fold_size*n_folds) // n_folds ≡ 0。WF_GAP 从未生效过。
+    #   2. gap=0 时 val_start = train_end，而下一折 train_start = k*fold_size 正好
+    #      等于本折 val_start，两段完全重合。实测 4 折里只有最后一折的 val 是真
+    #      样本外，val_score 取四折均值 → 75% 被污染。连带后果是 engine.py 里
+    #      「val < train*0.5 判过拟合」的门控形同虚设：两个分数算的是同一批 bar。
+    #
+    # 新布局把 T 切成 WF_N_FOLDS 个等长块，块内前 WF_TRAIN_RATIO 训练、后段验证：
+    #   [ train | gap | val | gap ][ train | gap | val | gap ] ...
+    # slice = (T - 2*K*gap) // K，stride = slice + 2*gap。
+    # 保证：所有 train 区间与所有 val 区间的并集互不相交。
+    #
+    # 两侧都要留 gap：target_ret 用 log(open[t+1+H]/open[t+1]) 向前看 H 根，所以
+    # train 尾部样本的答案会落进 val（需要 train→val 的 gap），val 尾部样本的答案
+    # 也会落进下一折的 train（需要 val→train 的 gap——这一侧旧实现完全没考虑）。
     # 因此 gap 取 max(20, 2H)：既保留原先 H1 数据的经验值，又随 horizon 放大。
-    # CPCV 模式（未实现）的 purge gap 应等于 WF_GAP，避免两套阈值。
+    #
     # 调整时同时检查：
-    #   1. engine.py _build_walk_forward_folds 的 val_start = train_end + gap
-    #   2. fold_size 应 >> gap（建议 fold_size >= 5*gap）以保证 val 有效性
-    WF_GAP: int = max(20, 2 * TARGET_HORIZON)
+    #   1. engine.py _build_walk_forward_folds 仍须维持 val_start == train_end + gap
+    #      （tests/property/test_prop_engine.py 的 Property 10 依赖这条）
+    #   2. slice 应 >> gap（建议 slice >= 5*gap）以保证 val 段有效
+    #   3. 改动任一项都要同步 WF_SCHEME，否则旧 checkpoint 的 best_score 会被误当
+    #      成可比的分数继续用
+    WF_GAP:          int   = max(20, 2 * TARGET_HORIZON)
+    WF_N_FOLDS:      int   = 4      # 折数。新语义：直接等于折数（旧实现是 n_folds-1）
+    WF_TRAIN_RATIO:  float = 0.75   # 每块内训练段占比，其余留给验证段
+
+    # 折叠口径版本号。写进 checkpoint 与校准表；加载 checkpoint 时不匹配就拒绝
+    # 沿用旧的 best_score / best_formula / elite pool（分数跨口径不可比）。
+    #   "intra_v1"：折内切分 + 双侧 purge（2026-08-12 起）
+    # 此前的重叠口径没有这个字段，缺失即视为不匹配。
+    WF_SCHEME:       str   = "intra_v1"
 
     # ── 公式结构约束（2026-07-05 新增）──────────────────────────────────
     # 背景：index 组因子因 TS_RANK 连续使用退化为 beta 因子（91.8% 做多），
