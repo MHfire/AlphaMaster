@@ -33,7 +33,7 @@ from config import Config
 from data_pipeline.data_manager import MT5DataManager
 from data_pipeline.fetcher import MT5DataFetcher
 from data_pipeline.single_symbol_manager import SingleSymbolDataManager
-from model_core.engine import AlphaEngine
+from model_core.engine import AlphaEngine, score_provenance
 from model_core.config import ModelConfig
 from model_core.vocab import VOCAB_VERSION
 from utils.naming import find_checkpoints, strategy_filename, timeframe_from_mt5
@@ -81,6 +81,7 @@ def save_group_strategy(engine: AlphaEngine, group_name: str, symbols: list[str]
         "symbols":       symbols,
         "formula":       engine.best_formula,
         "best_score":    engine.best_score,
+        **score_provenance(engine),
     }, indent=2))
 
     # 各品种文件（runner 按品种名加载）
@@ -93,6 +94,7 @@ def save_group_strategy(engine: AlphaEngine, group_name: str, symbols: list[str]
             "group":         group_name,
             "formula":       engine.best_formula,
             "best_score":    engine.best_score,
+            **score_provenance(engine),
             "source":        f"group_{group_name}",
         }, indent=2))
 

@@ -28,7 +28,7 @@ configure_train_stdio()
 from config import Config
 from data_pipeline.parquet_manager import ParquetDataManager, inspect_parquet_file
 from model_core.config import ModelConfig
-from model_core.engine import AlphaEngine
+from model_core.engine import AlphaEngine, score_provenance
 from model_core.vocab import VOCAB_VERSION
 from utils.naming import (
     checkpoint_pattern,
@@ -223,6 +223,7 @@ def _save_strategy(engine: AlphaEngine, symbol: str, timeframe: str, data_file: 
         if engine.best_formula
         else None,
         "best_score": engine.best_score,
+        **score_provenance(engine),
         "train_steps": ModelConfig.TRAIN_STEPS,
     }
     # 训练跑满时 engine 已生成校准表；中途退出则没有，此时保留文件里的旧表

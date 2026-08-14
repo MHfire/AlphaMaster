@@ -1610,7 +1610,9 @@ function renderForecastStats(name, d) {
     { label: "涨样本命中", raw: Number(hit.hit_on_up), fmt: "pctPlain", cls: hit.hit_on_up >= 0.5 ? "pos" : "neg" },
     { label: "跌样本命中", raw: Number(hit.hit_on_down), fmt: "pctPlain", cls: hit.hit_on_down >= 0.5 ? "pos" : "neg" },
     { label: "实际上涨占比", raw: Number(hit.up_rate), fmt: "pctPlain", cls: "" },
-    { label: "IC 稳定性", raw: Number(d.ic_stability), fmt: "signed", cls: "accent" },
+    // 全序列口径，且自 2026-08-14 起不再进入训练分数（折内窗口上这个统计量
+    // 的零分布 sd 就有 0.70，测不出东西）。标注清楚，否则极易与分数挂钩误读。
+    { label: "IC 稳定性(全序列·不进分数)", raw: Number(d.ic_stability), fmt: "signed", cls: "accent" },
     { label: "十档首尾差", raw: Number(d.deciles?.top_minus_bottom), fmt: "ic", cls: "accent" },
   ];
   el.innerHTML =

@@ -93,6 +93,7 @@ def train_single(fetcher, symbol: str, offline: bool):
 def _save_strategy(engine, symbol, timeframe=None):
     """保存单品种策略"""
     import json
+    from model_core.engine import score_provenance
     from model_core.vocab import VOCAB_VERSION
 
     pathlib.Path("strategies").mkdir(exist_ok=True)
@@ -107,6 +108,7 @@ def _save_strategy(engine, symbol, timeframe=None):
         "formula_decoded": engine._decode_formula(engine.best_formula)
             if engine.best_formula else None,
         "best_score": engine.best_score,
+        **score_provenance(engine),
         "train_steps": ModelConfig.TRAIN_STEPS,
     }
     with open(path, "w") as f:

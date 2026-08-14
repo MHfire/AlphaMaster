@@ -373,6 +373,11 @@ def _hit_stats(
         "p_value": round(_balanced_p_value(balanced, n_up, n_down, horizon), 6),
         "coverage": round(coverage, 4),
         "n_calls": c_up + c_dn,
+        # 分侧开口数：只有合计数的话，「一侧几乎不开口」这种退化会被合计数掩盖。
+        # 训练端对同一现象的处理是按基准率填充那一侧（见 MT5Backtest._hit_rate），
+        # 验收端要能看见它发生过。
+        "n_long_calls": c_up,
+        "n_short_calls": c_dn,
         "coverage_actual": round((c_up + c_dn) / n_all, 4),
     }
     if c_up and c_dn:

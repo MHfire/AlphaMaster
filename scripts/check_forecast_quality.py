@@ -109,11 +109,37 @@ def check_symbol(sym: str, st: dict) -> list[Check]:
         out.append(Check("两侧均衡", "n/a", SKIP, "无表态样本。"))
     else:
         gap = abs(a_up - a_dn)
-        v = PASS if gap <= 0.12 else (WARN if gap <= 0.20 else FAIL)
+        worst = min(a_up, a_dn)
+        # 光看差距会把「两侧双双平庸」判成完美均衡：52%/52% 差距为 0，却是
+        # 两边都不会判方向。所以差距与下限要同时满足，取两者里更差的判定。
+        v_gap = PASS if gap <= 0.12 else (WARN if gap <= 0.20 else FAIL)
+        v_floor = PASS if worst >= 0.60 else (WARN if worst >= 0.55 else FAIL)
+        v = FAIL if FAIL in (v_gap, v_floor) else (
+            WARN if WARN in (v_gap, v_floor) else PASS
+        )
         out.append(Check(
-            "两侧均衡", f"说涨准 {a_up:.3f} / 说跌准 {a_dn:.3f}", v,
+            "两侧均衡", f"说涨准 {a_up:.3f} / 说跌准 {a_dn:.3f}"
+                        f"（差距 {gap:.3f}，弱侧 {worst:.3f}）", v,
             "两边差距 >0.20 说明模型只是在押一个方向，"
-            "另一边的表态是拿来凑数的，实盘会单边亏。",
+            "另一边的表态是拿来凑数的，实盘会单边亏。"
+            " 弱侧还要 ≥0.60：差距为 0 也可能是两边都在掷硬币。",
+        ))
+
+    # ---- 4b. 分侧开口数：有没有一侧几乎不开口 ----
+    c_up, c_dn = hit.get("n_long_calls"), hit.get("n_short_calls")
+    if c_up is None or c_dn is None:
+        out.append(Check(
+            "分侧开口数", "n/a", SKIP,
+            "报告缺 n_long_calls/n_short_calls，是补上这两个字段之前的旧报告。",
+        ))
+    else:
+        few = min(c_up, c_dn)
+        v = PASS if few >= 100 else (WARN if few >= 30 else FAIL)
+        out.append(Check(
+            "分侧开口数", f"看涨 {c_up} / 看跌 {c_dn}", v,
+            "某一侧开口过少时，那一侧的精确率只是几次巧合。"
+            " 训练端遇到同样情况会把该侧按无条件基准率填充"
+            "（见 MT5Backtest._hit_rate），等于那一半分数根本没被测量。",
         ))
 
     # ---- 5. 弃权到底有没有用：与全覆盖口径对比 ----
@@ -145,7 +171,10 @@ def check_symbol(sym: str, st: dict) -> list[Check]:
             "IC", f"{ic:+.4f} (噪声地板 {floor:.4f})", v,
             "因子与未来收益的相关系数。低于噪声地板说明相关性和随机数没区别。",
         ))
-    mono = (st.get("deciles") or {}).get("monotonicity")
+    dec = st.get("deciles") or {}
+    mono = dec.get("monotonicity")
+    rows = dec.get("bins") or []
+    n_bins = dec.get("n_bins") or len(rows)
     if mono is None:
         out.append(Check(
             "分档单调性", "n/a", SKIP,
@@ -155,10 +184,42 @@ def check_symbol(sym: str, st: dict) -> list[Check]:
     else:
         v = PASS if mono >= 0.6 else (WARN if mono >= 0.3 else FAIL)
         out.append(Check(
-            "分档单调性", _fmt(mono, 3), v,
-            "因子分十档后「档位越高未来收益越高」的秩相关。"
-            "IC 高但不单调说明相关性只来自少数极端样本，实时端会踩空。",
+            "分档单调性", f"{mono:.3f}（实际 {n_bins} 档）", v,
+            f"因子分档后「档位越高未来收益越高」的秩相关。"
+            f"IC 高但不单调说明相关性只来自少数极端样本，实时端会踩空。"
+            f" 注意标称是十档但等频分位点会因取值重复而合并，"
+            f"这轮实际只有 {n_bins} 档——秩相关是在这 {n_bins} 个点上算的。",
         ))
+
+    # ---- 6b. 单调性那个标量掩盖了什么：倒挂幅度与档内样本失衡 ----
+    if len(rows) >= 3:
+        mr = [r.get("mean_ret", 0.0) for r in rows]
+        ns = [r.get("n", 0) or 0 for r in rows]
+        inv = max([mr[i] - mr[i + 1] for i in range(len(mr) - 1)] + [0.0])
+        spread = abs(dec.get("top_minus_bottom") or 0.0)
+        ratio = inv / spread if spread > 0 else None
+        if ratio is None:
+            out.append(Check("相邻档倒挂", "n/a", SKIP, "首尾档收益差为 0，没法归一。"))
+        else:
+            v = PASS if ratio <= 0.25 else (WARN if ratio <= 0.50 else FAIL)
+            out.append(Check(
+                "相邻档倒挂", f"最大回退 {inv:.5f}，占首尾差 {ratio:.1%}", v,
+                "秩相关是个标量，0.75 这样的分数可以由「一处严重倒挂」或"
+                "「整体略微不齐」造成，两者含义完全不同。这一项直接量最坏的那"
+                "一步倒退有多大。600028 H1 五轮实测在 2%~19% 之间，所以这是一道"
+                "防止将来恶化的护栏，不是用来重判那五轮的。",
+            ))
+        if min(ns) > 0:
+            imb = max(ns) / min(ns)
+            # 只警告不判死：档内失衡说明因子取值粘、等频分位点重合，这解释了
+            # 为什么单调性不可靠，但它本身不构成「不能上线」。
+            v = PASS if imb <= 2.0 else WARN
+            out.append(Check(
+                "档内样本均衡", f"最大/最小 = {max(ns)}/{min(ns)} = {imb:.1f}x", v,
+                "等频分档本应各档样本相当（比值≈1）。比值大说明因子取值大量重复，"
+                "分位点被挤到一起——TS_MIN/TS_MAX 这类「地板型」算子最容易造成"
+                "这种粘滞。此时上面那个单调性要打折扣看。",
+            ))
 
     # ---- 7. 校准表：实时端换算概率的依据 ----
     cal = st.get("calibration") or {}
@@ -176,7 +237,131 @@ def check_symbol(sym: str, st: dict) -> list[Check]:
             "上下界重合说明因子取值太集中，闸门形同虚设。",
         ))
 
+    # ---- 8. 分段稳健性：是不是只在某一种行情里有效 ----
+    out.append(_check_regimes(st))
+
+    # ---- 9. 分数背离：分数说好，报告说一般 ----
+    out.extend(_check_divergence(sym, st))
+
     return out
+
+
+def _check_regimes(st: dict) -> Check:
+    """行情分段与波动分段里都不能跌破掷硬币。
+
+    这是本脚本此前最大的盲区：600028 H1 实测有整轮因子在下跌段只有 48.69% /
+    49.31%（IC 约等于 0），却因为上涨段和震荡段拉高了总平均而全项通过。实时端
+    不会挑行情，某一段掷硬币就意味着那段时间里全是瞎报。
+
+    判据只用 balanced，不用分段 IC：单段 n_move 只有 200~500，按 horizon 折算后
+    IC 噪声地板是 0.28~0.41，而真实因子的单段 IC 在 0.07~0.34——实测 5 轮 × 6 组
+    共 30 个组合里能过地板的只有 3 个，拿它当判据等于全拒。
+
+    balanced 为 None 的组（样本不足或单侧为空）属于「无法判定」，跳过不计。
+    """
+    groups = (st.get("regimes") or []) + (st.get("vol_regimes") or [])
+    scored = [
+        (str(g.get("regime") or g.get("vol_regime") or "?"), g["balanced"], g)
+        for g in groups if g.get("balanced") is not None
+    ]
+    if not scored:
+        return Check(
+            "分段稳健性", "n/a", SKIP,
+            "报告里没有 regimes/vol_regimes，或每一组的样本都不足以判定。",
+        )
+    name, worst, row = min(scored, key=lambda x: x[1])
+    skipped = len(groups) - len(scored)
+    v = FAIL if worst < 0.5 else (WARN if worst < 0.52 else PASS)
+    ic = row.get("ic")
+    tail = f"，共 {len(scored)} 组可判" + (f"、{skipped} 组样本不足" if skipped else "")
+    return Check(
+        "分段稳健性",
+        f"最弱 {name} 段 {worst:.2%}"
+        f"（IC {ic:+.4f}，n={row.get('n_move')}）{tail}" if ic is not None
+        else f"最弱 {name} 段 {worst:.2%}{tail}",
+        v,
+        "把验证段按行情（上涨/震荡/下跌）与波动（低/中/高）各分三组，"
+        "每组内以该组因子中位数为界算平衡准确率。"
+        " 任何一组 <0.5 即不达标：实时端不会挑行情，那一段就是在瞎报。"
+        " 训练端的冠军准入已经用同一条判据把关"
+        "（见 AlphaEngine._check_regime_robustness），"
+        "所以这里报不达标通常意味着报告与训练用的不是同一批数据或同一个口径。",
+    )
+
+
+def _check_divergence(sym: str, st: dict) -> list[Check]:
+    """分数与报告背离：评分函数被钻空子的直接特征。
+
+    五轮实测里最该报警的信号，恰恰是 best_score 一路涨而表态命中、弃权增益、
+    p 值一路跌。任何单项检查都看不见这件事，因为它是**两个体系之间**的矛盾。
+    """
+    out: list[Check] = []
+    meta = _load_strategy_meta(sym)
+    if meta is None:
+        out.append(Check(
+            "分数口径", "n/a", SKIP,
+            f"没找到 {sym} 对应的策略 JSON，或它没有 forecast_score_version 字段"
+            f"（fc_v1 时代的旧产物，分数与当前口径不可比，跳过而不是照单比较）。",
+        ))
+        return out
+
+    ver, best, train = (
+        meta.get("forecast_score_version"),
+        meta.get("best_score"),
+        meta.get("train_score"),
+    )
+    out.append(Check(
+        "分数口径", f"{ver}，验证段分数 {best:.4f}" if best is not None else str(ver),
+        PASS,
+        "评分口径版本。跨版本的 best_score 不可比，"
+        "换代时 load_checkpoint 会主动丢弃旧分数。",
+    ))
+
+    if train is None:
+        out.append(Check(
+            "训练/验证分数落差", "n/a", SKIP,
+            "策略 JSON 里没有 train_score，是补上这个字段之前的旧产物。",
+        ))
+    else:
+        gap = (best or 0.0) - train
+        # forecast 模式下训练段分数常年为负而验证段上到 1.4，这个落差不是
+        # 「泛化得好」，而是两段的样本结构不同（训练段长 3 倍、切点在自己身上
+        # 拟合）。engine 里那道 val < train*0.5 的过拟合门控因为 train_score
+        # 极少 >0.5 而基本不触发，这里补上可见性。
+        v = WARN if (train < 0 and (best or 0.0) > 0.5) else PASS
+        out.append(Check(
+            "训练/验证分数落差",
+            f"训练 {train:+.4f} → 验证 {best:+.4f}（落差 {gap:+.4f}）", v,
+            "验证段分数远高于训练段不代表泛化好。训练段更长、切点又是在它自己"
+            "身上定的，两段口径本就不同。"
+            " 训练段为负而验证段很高时，说明分数主要来自两段的结构差异而不是"
+            "因子的预测力，engine 那道 val<train*0.5 的过拟合门控在这种情况下"
+            "也不会触发。",
+        ))
+    return out
+
+
+def _load_strategy_meta(sym: str) -> dict | None:
+    """找该品种的策略 JSON；缺评分口径版本的旧文件一律当成找不到。
+
+    文件名、报告里的键、JSON 里的 symbol 字段三者未必一致（实测文件叫
+    best_SH600028_H1.json、字段却是 "600028"），所以按去掉交易所前缀后的数字
+    部分匹配，文件名和 symbol 字段命中任一即可。
+    """
+    def _core(s: str) -> str:
+        return s.split("_")[0].upper().removeprefix("SH").removeprefix("SZ")
+
+    want = _core(sym)
+    for p in sorted((ROOT / "strategies").glob("best_*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(d, dict) or not d.get("forecast_score_version"):
+            continue
+        if want in p.stem.upper() or _core(str(d.get("symbol") or "")) == want:
+            return d
+    return None
 
 
 def main() -> int:

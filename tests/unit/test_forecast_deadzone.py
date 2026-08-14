@@ -182,9 +182,13 @@ def test_hit_rate_cuts_ignore_mask():
     mask = factor > 299.5      # 只留高分区，其收益全是正的
 
     hit, base, n = MT5Backtest._hit_rate(factor, ret, mask, coverage=0.3)
-    # 切点仍取自全体（15%/85% 分位 ≈ 59.85 / 339.15），掩码把看跌区整段抹掉，
-    # 单侧样本为 0，按实现应判定样本不足并返回 0
-    assert (hit, base, n) == (0.0, 0.0, 0)
+    # 切点仍取自全体（15%/85% 分位 ≈ 59.85 / 339.15），掩码把看跌区整段抹掉。
+    # 看涨侧 60 个样本全对，但掩码后的样本本来就 100% 是涨的，无条件基准率
+    # p_up = 1.0，缺口侧按基准率填 acc_dn = 0.0，平均恰好回到 0.5——「永远猜涨」
+    # 拿不到任何分数。这正是基准率填充要保证的性质；若改回填固定 0.5，这里会
+    # 变成 0.75，凭掩码的偏斜白拿 2.5 分。
+    assert (hit, base) == (0.5, 0.5)
+    assert n == 60                # 被基准率顶替的那一侧不计入表态样本数
 
     hit_all, base_all, n_all = MT5Backtest._hit_rate(factor, ret, coverage=0.3)
     assert base_all == 0.5
@@ -249,11 +253,16 @@ def test_hit_rate_perfect_factor_is_one():
 def test_hit_rate_degenerate_when_quantiles_collide():
     """因子取值大量重复导致两个分位点重合时不得给出分数。
 
-    常数因子退回中位数切分后一侧为空，样本守卫必须拦住——否则会拿另一侧的
-    单向精确率当成命中率，凭样本涨跌比就能刷分。
+    常数因子退回中位数切分后一侧为空，缺口侧按无条件基准率填充，命中率必须
+    **恰好**回到 0.5、评分项恰好为 0——否则会拿另一侧的单向精确率当成命中率，
+    凭样本涨跌比就能刷分。这里断言 hit_score 而不是返回值字面量：字面量里的
+    表态样本数只是实现细节，恒等于 0 的那个分数才是这条约束的实质。
     """
     ret = torch.randn(1, 800, generator=torch.Generator().manual_seed(13)) * 0.01
-    assert MT5Backtest._hit_rate(torch.zeros(1, 800), ret) == (0.0, 0.0, 0)
+    hit, base, _ = MT5Backtest._hit_rate(torch.zeros(1, 800), ret)
+    # 容差留到 1e-7：基准率是 float32 上 800 个样本求均值，抵消后还剩约 7e-9 的
+    # 舍入残差。乘上 _FORECAST_HIT_SCALE=10 仍是 1e-6 量级，对分数没有意义。
+    assert hit - base == pytest.approx(0.0, abs=1e-7)
 
     # 单侧样本不足 _FORECAST_MIN_CALL_SAMPLES 也要拦
     short = torch.arange(60, dtype=torch.float32).unsqueeze(0)

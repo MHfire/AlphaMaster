@@ -63,6 +63,28 @@ except ImportError:
     _CHECKPOINT_DIR = pathlib.Path("checkpoints")
 
 
+def score_provenance(engine) -> dict:
+    """best_score 的出身：口径版本 + 训练段分数。
+
+    有四处在写策略 JSON（engine._save_strategy_live、train_file、train_single、
+    main），从前各写各的字段列表，加一个字段就得改四处、漏一处就得等到验收时
+    才发现。这里统一出一份，四处都调它。
+
+    - wf_scheme / forecast_score_version：best_score 只在同口径内可比，验收脚本
+      靠这两个字段决定是拿它做对照还是跳过（缺失即为旧产物）。
+    - train_score：冠军当选时的训练段分数。报告只覆盖验证段，两段的落差看不见，
+      而这个落差本身就是「分数没在度量因子好坏」的证据，必须在产物里留档。
+    """
+    return {
+        "wf_scheme": ModelConfig.WF_SCHEME,
+        "forecast_score_version": (
+            ModelConfig.FORECAST_SCORE_VERSION
+            if ModelConfig.REWARD_MODE == "forecast" else None
+        ),
+        "train_score": getattr(engine, "_best_train_score", None),
+    }
+
+
 def _strategy_file_for_symbol(symbol: str | None, timeframe: str | None = None) -> str:
     """返回该品种 + 周期对应的策略文件路径。
 
@@ -363,6 +385,10 @@ class AlphaEngine:
 
         self.best_score   = -float('inf')
         self.best_formula = None
+        # 冠军当选时的训练段分数。只用于验收对照：forecast 模式下训练段分数常年
+        # 为负而验证段上了 1.4，这个落差本身就是「分数没在度量因子好坏」的证据，
+        # 但报告里看不见训练段，必须在这里留档。
+        self._best_train_score: float | None = None
         self._best_snapshot: dict | None = None
         # 「因子值 → 上涨概率」映射表，训练末尾用验证段样本生成一次
         self.calibration: dict | None = None
@@ -578,6 +604,100 @@ class AlphaEngine:
             return False, detail, "因子区分度不足跳过"
         return True, detail, ""
 
+    def _check_regime_robustness(
+        self,
+        res:    torch.Tensor,
+        t_ret:  torch.Tensor,
+        t_mask: torch.Tensor | None,
+        folds:  list[dict],
+    ) -> tuple[bool, str]:
+        """冠军准入：因子不得在任何一种行情状态里跌破掷硬币。
+
+        为什么放在这里而不是写进奖励：改完评分之后目标函数只剩两个纯时序项
+        （0.30*ic + 0.40*hit），而验收脚本查的是 regime 稳健性、分档单调性、
+        两侧均衡。两边度量的东西不一样，中间若没有反馈通路，就会一路跑到 9000
+        步才发现产出全部不达标。这道门控把验收脚本里**唯一真正有区分度**的那条
+        判据前移到冠军准入：实测五轮里精准拦下 16:19（下跌段 48.69%）与 16:43
+        （49.31%），放过 16:04 / 16:15 / 16:27。
+
+        判据只用 balanced，不用 regime IC：单组 n_move 只有 237~509，按 H 折算
+        后噪声地板是 0.28~0.41，而任何真实因子的单段 IC 都在 0.07~0.34——实测
+        5 轮 × 6 组共 30 个组合里 IC 能过地板的只有 3 个，拿它当判据等于全拒。
+
+        注意这里的 balanced 是**全覆盖、以各组自身中位数为阈值**的平衡准确率
+        （见 forecast_eval._group_stats），回答的是「因子在这个行情状态里排序
+        方向对不对」，与弃权口径的 hit_score 不是一回事，两者不重复。
+
+        只拦冠军，不拦精英池：_update_elite_pool 在准入判定之外，探索仍然自由。
+        这道门保护的是要交付的产物（策略 JSON 与校准表）。
+
+        Returns:
+            (是否通过, 用于日志的简述)。缺数据或样本不足以判定时一律放行。
+        """
+        if ModelConfig.REWARD_MODE != "forecast":
+            return True, ""
+
+        raw = getattr(self.data_manager, "raw_dict", None)
+        opens = None if raw is None else raw.get("open")
+        if opens is None or opens.shape != res.shape:
+            return True, ""
+
+        from .forecast_eval import _regime_stats, _vol_regime_stats, _atr_pct
+
+        H = int(ModelConfig.TARGET_HORIZON)
+        slices = [(f["val_start"], f["val_end"]) for f in folds]
+        if not slices:
+            return True, ""
+
+        # trail / regime_thr 的构造必须与报告端第 728-735 行逐字一致，否则训练期
+        # 拦下的和验收时判掉的不是同一批 bar。
+        W = max(20, H * 4)
+        worst_name, worst_val = "", 1.0
+        for n in range(res.shape[0]):
+            log_open = torch.log(opens[n].clamp(min=1e-9))
+            trail = torch.zeros_like(log_open)
+            if log_open.numel() > W:
+                trail[W:] = log_open[W:] - log_open[:-W]
+
+            f_val = torch.cat([res[n, lo:hi] for lo, hi in slices])
+            r_val = torch.cat([t_ret[n, lo:hi] for lo, hi in slices])
+            trail_val = torch.cat([trail[lo:hi] for lo, hi in slices])
+            m_val = (
+                None if t_mask is None
+                else torch.cat([t_mask[n, lo:hi] for lo, hi in slices]).bool()
+            )
+            regime_thr = float(trail_val.abs().quantile(0.5).item())
+
+            groups = _regime_stats(f_val, r_val, trail_val, regime_thr, m_val)
+
+            atr = None
+            if all(k in raw for k in ("high", "low", "close")):
+                try:
+                    atr = _atr_pct({
+                        "close": raw["close"][n].unsqueeze(0).float(),
+                        "high":  raw["high"][n].unsqueeze(0).float(),
+                        "low":   raw["low"][n].unsqueeze(0).float(),
+                    })
+                except (KeyError, IndexError, TypeError, AttributeError):
+                    atr = None
+            if atr is not None and atr.numel() == log_open.numel():
+                atr_val = torch.cat([atr[lo:hi] for lo, hi in slices])
+                groups = groups + _vol_regime_stats(f_val, r_val, atr_val, m_val)
+
+            for g in groups:
+                bal = g.get("balanced")
+                # balanced 为 None：该组 n_move < MIN_BIN_SAMPLES 或单侧为空，
+                # 属于「无法判定」，不能当成不达标。
+                if bal is None:
+                    continue
+                if bal < worst_val:
+                    worst_val = float(bal)
+                    worst_name = str(g.get("regime") or g.get("vol_regime") or "?")
+
+        if worst_name and worst_val < 0.5:
+            return False, f"{worst_name}段平衡命中={worst_val:.2%}"
+        return True, (f"最弱分段={worst_name} {worst_val:.2%}" if worst_name else "")
+
     def _move_mask(self, t_ret: torch.Tensor) -> torch.Tensor | None:
         """取数据管理器上的有效波动掩码，仅 forecast 模式使用。
 
@@ -674,8 +794,9 @@ class AlphaEngine:
     def _maybe_ic_gate(reward: torch.Tensor, ic_mean) -> torch.Tensor:
         """交易模式下施加 IC 门控；forecast 模式下不施加。
 
-        预测模式的得分本身就以 IC 为主项（权重 0.35）并已含 IC 稳定性，
-        再乘一次 IC 门控等于对同一个信号重复计价，还会把连续得分打成台阶。
+        预测模式的得分本身就以 IC 为主项（权重 0.30），再乘一次 IC 门控等于对
+        同一个信号重复计价，还会把连续得分打成台阶。折内 _evaluate_fold_forecast
+        的乘子出于同样的理由已在 2026-08-14 收窄成只惩罚方向翻转。
         """
         if ModelConfig.REWARD_MODE == "forecast":
             return reward
@@ -1091,16 +1212,29 @@ class AlphaEngine:
                         pass
                     else:
                         healthy, health_info, why = self._check_factor_health(res)
+                        regime_ok, regime_info = (
+                            self._check_regime_robustness(res, t_ret, t_mask, folds)
+                            if healthy else (True, "")
+                        )
                         if not healthy:
                             tqdm.write(
                                 f"[{why} @ 第{step}步] 验证={final_val:.3f} "
                                 f"IC={ic_i:.4f} {health_info} | 不更新最优"
                             )
                             pass
+                        elif not regime_ok:
+                            # 只在某些行情状态里有效的因子不交付：实时端不会挑
+                            # 行情，下跌段掷硬币的因子上线就是在那段时间里瞎报。
+                            tqdm.write(
+                                f"[分段稳健性不足 @ 第{step}步] 验证={final_val:.3f} "
+                                f"IC={ic_i:.4f} {regime_info} | 不更新最优"
+                            )
+                            pass
                         else:
                             old_best = self.best_score
                             self.best_score   = final_val
                             self.best_formula = fml
+                            self._best_train_score = float(train_val)
                             self._best_snapshot = copy.deepcopy(self.model.state_dict())
                             self._best_update_step = step
                             self._stagnation_steps = 0
@@ -1120,7 +1254,8 @@ class AlphaEngine:
                             tqdm.write(
                                 f"[!] 新最优 @ 第{step}步: 验证={final_val:.3f} "
                                 f"(原 {old_best:.3f}，+{final_val-old_best:.3f}) "
-                                f"IC={ic_i:.4f} {health_info} {cal_info}| "
+                                f"IC={ic_i:.4f} {health_info} {cal_info}"
+                                f"{regime_info + ' ' if regime_info else ''}| "
                                 f"{fml}\n    {self._decode_formula(fml)}"
                             )
                 self._update_elite_pool(final_val, fml, step)
@@ -1510,6 +1645,9 @@ class AlphaEngine:
             # 概率系统性偏高；缺这个字段即为那批需要作废的旧表。
             table["wf_scheme"] = ModelConfig.WF_SCHEME
             table["wf_gap"] = int(folds[0].get("gap", 0)) if folds else 0
+            # 评分口径：决定了「哪条公式当上冠军、这张表给谁建」，因此也是这张表
+            # 的一部分身份信息。缺这个字段即为 fc_v1 时代的产物。
+            table["forecast_score_version"] = ModelConfig.FORECAST_SCORE_VERSION
             # 口径标记：实时端据此判断这张表的 prob_up 是不是「有效波动条件下」的
             # 概率。缺这个字段即为引入中性带之前的旧表。
             table["deadzone_atr"] = (
@@ -1553,6 +1691,7 @@ class AlphaEngine:
                 "symbol": self.target_symbol,
                 "formula": self.best_formula,
                 "best_score": self.best_score,
+                **score_provenance(self),
                 "formula_decoded": self._decode_formula(self.best_formula),
             }
             # 保留训练数据路径等元数据，避免 live 保存把 data_file 冲掉
@@ -1604,15 +1743,17 @@ class AlphaEngine:
         ckpt = {
             "step":                 step,
             "vocab_version":        VOCAB_VERSION,   # task 12.2: 版本校验所需
-            # 折叠口径版本：best_score / elite pool 的排序全部来自 val_score，
-            # 换了折叠口径这些分数就不可比。load_checkpoint 据此拒绝沿用。
+            # 折叠口径与评分口径版本：best_score / elite pool 的排序全部来自
+            # val_score，换了任一口径这些分数就不可比。load_checkpoint 据此拒绝沿用。
             "wf_scheme":            ModelConfig.WF_SCHEME,
             "wf_n_folds":           self.n_folds,
             "wf_gap":               ModelConfig.WF_GAP,
             "wf_train_ratio":       ModelConfig.WF_TRAIN_RATIO,
+            "forecast_score_version": ModelConfig.FORECAST_SCORE_VERSION,
             "model_state_dict":     self.model.state_dict(),
             "optimizer_state_dict": self.opt.state_dict(),
             "best_score":           self.best_score,
+            "best_train_score":     self._best_train_score,
             "best_formula":         self.best_formula,
             "best_snapshot":        self._best_snapshot,
             "factor_pool":          self.factor_pool,
@@ -1651,16 +1792,26 @@ class AlphaEngine:
         self.model.load_state_dict(ckpt["model_state_dict"], strict=False)
         self.opt.load_state_dict(ckpt["optimizer_state_dict"])
 
-        # ── 折叠口径校验 ──────────────────────────────────────────────────
+        # ── 口径校验（折叠 + 评分，任一不匹配都要重置）────────────────────
         # 权重和 optimizer 跨口径仍然可用（它们只是参数），但 best_score、
         # best_formula、best_snapshot、elite pool、factor pool 全部由 val_score
-        # 排序而来，换了折叠口径这些分数就不可比。沿用旧的 best_score 会让新口径
-        # 下的分数永远刷不过它，冠军再也不更新——必须显式丢弃而不是静默续训。
+        # 排序而来，换了折叠口径或评分口径这些分数就不可比。沿用旧的 best_score
+        # 会让新口径下的分数永远刷不过它，冠军再也不更新——必须显式丢弃而不是
+        # 静默续训。fc_v1→fc_v2 实测分数整体下移（1.434→1.346 等），旧值一律偏高。
         ckpt_scheme = ckpt.get("wf_scheme")
-        scheme_ok = ckpt_scheme == ModelConfig.WF_SCHEME
+        ckpt_score_ver = ckpt.get("forecast_score_version")
+        wf_ok = ckpt_scheme == ModelConfig.WF_SCHEME
+        # 评分口径只对 forecast 模式有意义；交易模式的分数不走 _forecast_objective，
+        # 不该被这个字段牵连重置。
+        score_ok = (
+            ModelConfig.REWARD_MODE != "forecast"
+            or ckpt_score_ver == ModelConfig.FORECAST_SCORE_VERSION
+        )
+        scheme_ok = wf_ok and score_ok
         if scheme_ok:
             self.best_score          = ckpt.get("best_score",  -float('inf'))
             self.best_formula        = ckpt.get("best_formula", None)
+            self._best_train_score   = ckpt.get("best_train_score", None)
             self._best_snapshot      = ckpt.get("best_snapshot", None)
             self.factor_pool         = ckpt.get("factor_pool", [])
             self._factor_pool_counter = ckpt.get("factor_pool_counter", 0)
@@ -1669,6 +1820,7 @@ class AlphaEngine:
         else:
             self.best_score           = -float('inf')
             self.best_formula         = None
+            self._best_train_score    = None
             self._best_snapshot       = None
             self.factor_pool          = []
             self._factor_pool_counter = 0
@@ -1683,10 +1835,19 @@ class AlphaEngine:
 
         completed = ckpt.get("step", 0)
         if not scheme_ok:
+            why = []
+            if not wf_ok:
+                why.append(
+                    f"折叠口径 {ckpt_scheme or '缺失（重叠口径的旧产物）'}"
+                    f" → {ModelConfig.WF_SCHEME}"
+                )
+            if not score_ok:
+                why.append(
+                    f"评分口径 {ckpt_score_ver or '缺失（四项加权的旧产物）'}"
+                    f" → {ModelConfig.FORECAST_SCORE_VERSION}"
+                )
             tqdm.write(
-                f"[检查点] 折叠口径不匹配："
-                f"checkpoint={ckpt_scheme or '缺失（重叠口径的旧产物）'} "
-                f"当前={ModelConfig.WF_SCHEME}。"
+                f"[检查点] 口径不匹配（{'；'.join(why)}）。"
                 f"已丢弃 best_score / best_formula / 精英池 / 因子池"
                 f"（旧分数在新口径下不可比，沿用会导致冠军永不更新）；"
                 f"模型权重与 optimizer 仍从第 {completed} 步续用。"
