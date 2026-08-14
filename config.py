@@ -124,7 +124,7 @@ class Config:
     # A 股后复权 parquet 目录（download_baostock_klines.py 的输出）。
     # 既是训练数据来源，也是东方财富实时源的历史底座——东方财富分钟线只回溯
     # 约 31 个交易日，不足实盘所需的 800 根，须由本地数据补齐。
-    HFQ_PARQUET_DIR       = os.getenv("HFQ_PARQUET_DIR", r"D:\Code\A股数据\parquet_hfq\stocks")
+    HFQ_PARQUET_DIR       = os.getenv("HFQ_PARQUET_DIR", r"D:\Code\A-shareMarketData\parquet_hfq\stocks")
 
     # ── 模型参数（仅供参考，训练实际使用 model_core.config.ModelConfig）────
     # 训练参数的权威来源是 model_core/config.py，这里的值不生效

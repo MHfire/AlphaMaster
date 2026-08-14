@@ -23,7 +23,7 @@ download_baostock_klines.py — 从 BaoStock 导出 A 股后复权 K 线
 
 用法:
     python download_baostock_klines.py --symbols 600028 --timeframes 15min,60min,daily
-    python download_baostock_klines.py --symbols 600028,000001 --out D:\\Code\\A股数据\\parquet_hfq\\stocks
+    python download_baostock_klines.py --symbols 600028,000001 --out D:\\Code\\A-shareMarketData\\parquet_hfq\\stocks
     python download_baostock_klines.py --symbols-file codes.txt --resume
 """
 from __future__ import annotations
@@ -42,7 +42,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from utils.naming import resolve_ashare_market
 
-DEFAULT_OUT = Path(r"D:\Code\A股数据\parquet_hfq\stocks")
+DEFAULT_OUT = Path(r"D:\Code\A-shareMarketData\parquet_hfq\stocks")
 
 CST = timezone(timedelta(hours=8))
 

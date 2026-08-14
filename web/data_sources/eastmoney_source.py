@@ -54,7 +54,7 @@ _PRESETS = ["600028", "600519", "000001", "300750", "601318", "000858"]
 
 def _hfq_dir() -> Path:
     from config import Config
-    return Path(getattr(Config, "HFQ_PARQUET_DIR", r"D:\Code\A股数据\parquet_hfq\stocks"))
+    return Path(getattr(Config, "HFQ_PARQUET_DIR", r"D:\Code\A-shareMarketData\parquet_hfq\stocks"))
 
 
 def _pure_code(symbol: str) -> str:
