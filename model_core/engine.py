@@ -43,7 +43,12 @@ from .vm import StackVM
 from .backtest import MT5Backtest, estimate_periods_per_year
 from .vocab import FORMULA_VOCAB, VOCAB_VERSION, VocabVersionMismatchError  # task 12.2
 
-from utils.naming import checkpoint_filename, history_filename, strategy_filename
+from utils.naming import (
+    checkpoint_filename,
+    export_filename,
+    history_filename,
+    strategy_filename,
+)
 
 # P3：冠军在场时间稳健性校验所需
 try:
@@ -1244,7 +1249,7 @@ class AlphaEngine:
                             # None，否则上一条公式的分档会被挂到新因子上，数值完全
                             # 对不上号。res 已算好，传进去可免掉一次全量 vm.execute。
                             self.calibration = self._build_calibration(res)
-                            self._save_strategy_live()
+                            self._save_strategy_live(step)
                             cal_info = (
                                 f"概率表={self.calibration['n_bins']}档/"
                                 f"{self.calibration['n_samples']}样本/"
@@ -1662,9 +1667,12 @@ class AlphaEngine:
                 pass
             return None
 
-    def _save_strategy_live(self) -> None:
+    def _save_strategy_live(self, step: int | None = None) -> None:
         """每次 best_formula 更新时立即保存 strategy json。
         即使训练中途进程被杀（OOM/终端回收/Ctrl+C），也能保留最新最优公式。
+
+        同时按 export_filename 再写一份不会被下次覆盖的快照，方便回退到
+        某一任冠军。best_*.json 仍是当前最优，策略列表只扫那一类。
 
         P1-3 修复：原子写入（tmp + os.replace），避免写入中途被打断导致
         strategy JSON 截断损坏——既丢新最优也丢旧最优。异常打印告警。
@@ -1686,11 +1694,15 @@ class AlphaEngine:
                 except Exception:
                     existing = {}
 
+            train_step = int(
+                step if step is not None else getattr(self, "_best_update_step", 0) or 0
+            )
             strategy_data = {
                 "vocab_version": VOCAB_VERSION,
                 "symbol": self.target_symbol,
                 "formula": self.best_formula,
                 "best_score": self.best_score,
+                "train_step": train_step,
                 **score_provenance(self),
                 "formula_decoded": self._decode_formula(self.best_formula),
             }
@@ -1724,6 +1736,19 @@ class AlphaEngine:
             with open(tmp_path, "w", encoding="utf-8") as fp:
                 json.dump(strategy_data, fp, indent=2, ensure_ascii=False)
             os.replace(tmp_path, save_path)
+
+            snap_name = export_filename(
+                self.target_symbol,
+                strategy_data.get("timeframe") or self.timeframe,
+                train_step,
+                self.best_score,
+            )
+            snap_path = str(pathlib.Path(save_path).parent / snap_name)
+            snap_tmp = snap_path + ".tmp"
+            with open(snap_tmp, "w", encoding="utf-8") as fp:
+                json.dump(strategy_data, fp, indent=2, ensure_ascii=False)
+            os.replace(snap_tmp, snap_path)
+            tqdm.write(f"[策略] 已留档 {snap_path}")
         except Exception as exc:  # noqa: BLE001
             # 静默吞掉会让用户误以为策略已保存，实则没有
             try:
